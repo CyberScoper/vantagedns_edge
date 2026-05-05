@@ -93,7 +93,7 @@ func main() {
 	go metrics.Serve(cfg.Metrics.ListenAddr, logger)
 
 	// DNS listeners
-	srv := server.New(cfg.Server, store, filterPipe, rec, shipper, logger)
+	srv := server.New(cfg.Server, store, filterPipe, rec, shipper, syncer, logger)
 	if err := srv.Start(ctx); err != nil {
 		logger.Fatal("start servers", zap.Error(err))
 	}

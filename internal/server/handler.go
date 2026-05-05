@@ -31,8 +31,16 @@ func (s *Server) handle(ctx context.Context, configID string, req *dns.Msg) *dns
 	q := req.Question[0]
 	qname := strings.TrimSuffix(strings.ToLower(q.Name), ".")
 
-	// 1. Lookup профиля по config-id
+	// 1. Lookup профиля по config-id; если miss — lazy-fetch из control plane
 	profile, ok := s.store.Get(configID)
+	if !ok && s.syncer != nil {
+		fetchCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := s.syncer.FetchOne(fetchCtx, configID)
+		cancel()
+		if err == nil {
+			profile, ok = s.store.Get(configID)
+		}
+	}
 	if !ok {
 		// Неизвестный config_id → REFUSED
 		resp.Rcode = dns.RcodeRefused

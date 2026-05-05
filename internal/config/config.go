@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -76,7 +77,13 @@ type ResolverConfig struct {
 }
 
 type SyncConfig struct {
-	ControlPlaneAddr string `yaml:"control_plane_addr"` // "core.vantagedns.com:9090"
+	// Sprint 3 (poll-based HTTP)
+	ControlPlaneURL string        `yaml:"control_plane_url"` // "https://app.vantagedns.com"
+	PollInterval    time.Duration `yaml:"poll_interval"`     // "30s"
+	SharedToken     string        `yaml:"shared_token"`      // X-Edge-Token header
+
+	// Sprint 4 (gRPC stream + mTLS) — оставлено для будущего
+	ControlPlaneAddr string `yaml:"control_plane_addr"`
 	ClientCertPath   string `yaml:"client_cert_path"`
 	ClientKeyPath    string `yaml:"client_key_path"`
 	CACertPath       string `yaml:"ca_cert_path"`
@@ -148,4 +155,15 @@ func (s *Store) Count() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.profiles)
+}
+
+// ConfigIDs — список всех известных config-id, для batch-sync.
+func (s *Store) ConfigIDs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]string, 0, len(s.profiles))
+	for cid := range s.profiles {
+		out = append(out, cid)
+	}
+	return out
 }

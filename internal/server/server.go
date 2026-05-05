@@ -12,6 +12,7 @@ import (
 	"github.com/CyberScoper/vantagedns-server/edge/internal/filter"
 	"github.com/CyberScoper/vantagedns-server/edge/internal/log"
 	"github.com/CyberScoper/vantagedns-server/edge/internal/resolver"
+	"github.com/CyberScoper/vantagedns-server/edge/internal/sync"
 )
 
 type Server struct {
@@ -20,6 +21,7 @@ type Server struct {
 	pipeline *filter.Pipeline
 	resolver *resolver.Resolver
 	shipper  *log.Shipper
+	syncer   *sync.Client // для lazy-fetch unknown config-id
 	logger   *zap.Logger
 
 	doh   *DoHServer
@@ -34,6 +36,7 @@ func New(
 	pipeline *filter.Pipeline,
 	rec *resolver.Resolver,
 	shipper *log.Shipper,
+	syncer *sync.Client,
 	logger *zap.Logger,
 ) *Server {
 	s := &Server{
@@ -42,6 +45,7 @@ func New(
 		pipeline: pipeline,
 		resolver: rec,
 		shipper:  shipper,
+		syncer:   syncer,
 		logger:   logger,
 	}
 	if cfg.DoH.Enabled {

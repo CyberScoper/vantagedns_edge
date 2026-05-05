@@ -93,10 +93,16 @@ func (p *Pipeline) Check(profile *config.Profile, qname string) Result {
 		if !ok {
 			continue
 		}
-		if !bl.bloom.TestString(qname) {
+
+		// SECURITY (C-3): Bloom-фильтр хранит точные домены. Для поддоменов
+		// (ads.tracker.com при заблокированном tracker.com) нужно проверять
+		// не только qname, но и все его родительские домены через Bloom.
+		// Иначе matchSubdomain никогда не вызывается и блокировка обходится.
+		dominated := bloom_test_with_parents(bl.bloom, qname)
+		if !dominated {
 			continue
 		}
-		// Bloom hit — подтверждаем exact match
+		// Bloom hit — подтверждаем exact match или subdomain match
 		if _, hit := bl.exact[qname]; hit {
 			return Result{
 				Action:      ActionBlock,
@@ -146,6 +152,25 @@ func matchSubdomain(qname string, set map[string]struct{}) bool {
 	for i := 1; i < len(parts); i++ {
 		parent := strings.Join(parts[i:], ".")
 		if _, ok := set[parent]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// bloom_test_with_parents — SECURITY FIX (C-3).
+// Проверяет qname И все его родительские домены через Bloom-фильтр.
+// Это необходимо потому, что Bloom хранит точные домены из blocklist'а.
+// Без этого ads.tracker.com не даёт Bloom-hit при заблокированном tracker.com,
+// и matchSubdomain никогда не вызывается → блокировка поддоменов обходится.
+func bloom_test_with_parents(bf interface{ TestString(string) bool }, qname string) bool {
+	if bf.TestString(qname) {
+		return true
+	}
+	parts := strings.Split(qname, ".")
+	for i := 1; i < len(parts)-1; i++ { // -1: не проверяем TLD в одиночку
+		parent := strings.Join(parts[i:], ".")
+		if bf.TestString(parent) {
 			return true
 		}
 	}

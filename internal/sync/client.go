@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -23,12 +24,25 @@ import (
 	"github.com/CyberScoper/vantagedns-server/edge/internal/filter"
 )
 
+// negEntry — запись в negative cache (config_id которых нет в control plane).
+type negEntry struct {
+	expires time.Time
+}
+
+// SECURITY (H-3): negative cache для config_id с ответом 404.
+// Без него каждый DNS-запрос с несуществующим config_id вызывает HTTP-запрос
+// к control plane → Thundering Herd / amplification DoS на backend.
+const negativeCacheTTL = 60 * time.Second
+
 type Client struct {
 	cfg      config.SyncConfig
 	store    *config.Store
 	pipeline *filter.Pipeline
 	logger   *zap.Logger
 	http     *http.Client
+
+	negMu  sync.Mutex
+	negMap map[string]negEntry // config_id → expiry
 }
 
 func NewClient(cfg config.SyncConfig, store *config.Store, pipeline *filter.Pipeline, logger *zap.Logger) *Client {
@@ -38,7 +52,28 @@ func NewClient(cfg config.SyncConfig, store *config.Store, pipeline *filter.Pipe
 		pipeline: pipeline,
 		logger:   logger,
 		http:     &http.Client{Timeout: 10 * time.Second},
+		negMap:   make(map[string]negEntry),
 	}
+}
+
+func (c *Client) isNegativelyCached(configID string) bool {
+	c.negMu.Lock()
+	defer c.negMu.Unlock()
+	e, ok := c.negMap[configID]
+	if !ok {
+		return false
+	}
+	if time.Now().After(e.expires) {
+		delete(c.negMap, configID)
+		return false
+	}
+	return true
+}
+
+func (c *Client) setNegativeCache(configID string) {
+	c.negMu.Lock()
+	defer c.negMu.Unlock()
+	c.negMap[configID] = negEntry{expires: time.Now().Add(negativeCacheTTL)}
 }
 
 // Run — главный цикл. Каждый интервал тащит конфиги всех известных профилей.
@@ -114,6 +149,10 @@ func (c *Client) FetchOne(ctx context.Context, configID string) error {
 	if c.cfg.ControlPlaneURL == "" {
 		return fmt.Errorf("control plane disabled")
 	}
+	// SECURITY (H-3): пропускаем HTTP-запрос если config_id в negative cache.
+	if c.isNegativelyCached(configID) {
+		return fmt.Errorf("config_id %s: not found (cached)", configID)
+	}
 	return c.syncOne(ctx, configID)
 }
 
@@ -134,9 +173,15 @@ func (c *Client) syncOne(ctx context.Context, configID string) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		// Профиль удалён в control plane → удаляем локально
+		// Профиль удалён или никогда не существовал в control plane.
 		c.store.Delete(configID)
-		c.logger.Info("profile deleted upstream, removed locally", zap.String("config_id", configID))
+		// SECURITY (H-3): кэшируем 404 на negativeCacheTTL,
+		// чтобы не ходить в backend на каждый запрос с этим config_id.
+		c.setNegativeCache(configID)
+		c.logger.Info("profile not found upstream, negative-cached",
+			zap.String("config_id", configID),
+			zap.Duration("ttl", negativeCacheTTL),
+		)
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -148,7 +193,7 @@ func (c *Client) syncOne(ctx context.Context, configID string) error {
 		return fmt.Errorf("decode: %w", err)
 	}
 
-	c.store.Set(&config.Profile{
+	prof := &config.Profile{
 		ID:                   p.ID,
 		UserID:               p.UserID,
 		ConfigID:             p.ConfigID,
@@ -159,6 +204,9 @@ func (c *Client) syncOne(ctx context.Context, configID string) error {
 		CustomBlocklist:      p.CustomBlocklist,
 		CustomAllowlist:      p.CustomAllowlist,
 		LogRetentionDays:     p.LogRetentionDays,
-	})
+	}
+	// SECURITY (H-5): строим O(1)-lookup set'ы из slice'ов.
+	prof.BuildSets()
+	c.store.Set(prof)
 	return nil
 }

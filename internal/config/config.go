@@ -8,6 +8,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -117,9 +118,24 @@ type Profile struct {
 	ParentalCategories    []string // ["nsfw", "gambling", "violence"]
 	BlockSafeSearch       bool
 	BlockYouTubeRestrict  bool
-	CustomBlocklist       []string // exact-match domains
-	CustomAllowlist       []string // exact-match domains override
+	CustomBlocklist       []string            // исходные данные из control plane
+	CustomAllowlist       []string            // исходные данные из control plane
+	CustomBlockSet        map[string]struct{} // SECURITY (H-5): O(1) lookup set
+	CustomAllowSet        map[string]struct{} // SECURITY (H-5): O(1) lookup set
 	LogRetentionDays      int
+}
+
+// BuildSets строит CustomAllowSet / CustomBlockSet из slice-полей.
+// Вызывать после каждого обновления профиля.
+func (p *Profile) BuildSets() {
+	p.CustomAllowSet = make(map[string]struct{}, len(p.CustomAllowlist))
+	for _, d := range p.CustomAllowlist {
+		p.CustomAllowSet[strings.ToLower(strings.TrimSuffix(d, "."))] = struct{}{}
+	}
+	p.CustomBlockSet = make(map[string]struct{}, len(p.CustomBlocklist))
+	for _, d := range p.CustomBlocklist {
+		p.CustomBlockSet[strings.ToLower(strings.TrimSuffix(d, "."))] = struct{}{}
+	}
 }
 
 // Store — потокобезопасный in-memory store профилей.

@@ -105,12 +105,19 @@ func readDoHBody(r *http.Request) ([]byte, error) {
 		if dnsParam == "" {
 			return nil, errors.New("missing dns query parameter")
 		}
+		// GET параметр — base64url; максимальный размер DNS сообщения 65535 байт.
+		if len(dnsParam) > 87384 { // ceil(65535 * 4/3) — base64 overhead
+			return nil, errors.New("dns parameter too large")
+		}
 		return base64.RawURLEncoding.DecodeString(dnsParam)
 	case http.MethodPost:
 		if ct := r.Header.Get("Content-Type"); ct != "application/dns-message" {
 			return nil, errors.New("unsupported Content-Type")
 		}
-		return io.ReadAll(r.Body)
+		// SECURITY (H-4): ограничение 65535 байт согласно RFC 1035.
+		// Без LimitReader POST с бесконечным телом вызывает OOM процесса edge.
+		const maxDNSMsgSize = 65535
+		return io.ReadAll(io.LimitReader(r.Body, maxDNSMsgSize+1))
 	default:
 		return nil, errors.New("method not allowed")
 	}

@@ -77,11 +77,13 @@ func (p *Pipeline) DeleteBlocklist(id uint32) {
 func (p *Pipeline) Check(profile *config.Profile, qname string) Result {
 	qname = strings.TrimSuffix(strings.ToLower(qname), ".")
 
-	// 1. Custom allowlist всегда побеждает (override)
-	for _, d := range profile.CustomAllowlist {
-		if matchDomain(qname, d) {
-			return Result{Action: ActionAllow}
-		}
+	// 1. Custom allowlist — O(1) exact-match + subdomain check.
+	// SECURITY (H-5): заменён O(N) for-range на map lookup.
+	if _, ok := profile.CustomAllowSet[qname]; ok {
+		return Result{Action: ActionAllow}
+	}
+	if matchSubdomain(qname, profile.CustomAllowSet) {
+		return Result{Action: ActionAllow}
 	}
 
 	p.mu.RLock()
@@ -120,11 +122,13 @@ func (p *Pipeline) Check(profile *config.Profile, qname string) Result {
 		}
 	}
 
-	// 3. Custom blocklist (exact match)
-	for _, d := range profile.CustomBlocklist {
-		if matchDomain(qname, d) {
-			return Result{Action: ActionBlock, Category: "custom"}
-		}
+	// 3. Custom blocklist — O(1) exact-match + subdomain check.
+	// SECURITY (H-5): заменён O(N) for-range на map lookup.
+	if _, ok := profile.CustomBlockSet[qname]; ok {
+		return Result{Action: ActionBlock, Category: "custom"}
+	}
+	if matchSubdomain(qname, profile.CustomBlockSet) {
+		return Result{Action: ActionBlock, Category: "custom"}
 	}
 
 	// 4. Parental categories — TODO: domain → category lookup

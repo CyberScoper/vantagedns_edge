@@ -82,8 +82,12 @@ func main() {
 		logger.Fatal("init resolver", zap.Error(err))
 	}
 
-	// Async query log shipper
-	shipper := log.NewShipper(cfg.Sync.ControlPlaneAddr, logger)
+	// Async query log shipper — батчит и пушит в /api/edge/queries
+	shipper := log.NewShipper(log.Config{
+		ControlPlaneURL: cfg.Sync.ControlPlaneURL,
+		SharedToken:     cfg.Sync.SharedToken,
+		NodeID:          cfg.NodeID,
+	}, logger)
 
 	// gRPC client → control plane (Sprint 3)
 	syncer := sync.NewClient(cfg.Sync, store, filterPipe, logger)

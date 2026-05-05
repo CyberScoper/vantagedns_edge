@@ -53,9 +53,24 @@ func (c *Cache) Get(q dns.Question) (*dns.Msg, bool) {
 
 func (c *Cache) Set(q dns.Question, msg *dns.Msg) {
 	ttl := minTTL(msg)
+
+	// SECURITY (C-2): Negative caching — кэшируем NXDOMAIN и пустые ответы
+	// с фиксированным TTL, чтобы предотвратить DNS Water Torture атаку.
+	// Без negative cache каждый запрос несуществующего домена проходит
+	// до upstream resolver, что позволяет исчерпать ресурсы через поток
+	// случайных несуществующих поддоменов.
+	const negativeTTL uint32 = 60 // секунды
+	isNegative := msg.Rcode == dns.RcodeNameError || // NXDOMAIN
+		msg.Rcode == dns.RcodeServerFailure || // SERVFAIL
+		(msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0) // пустой ответ (NODATA)
+
 	if ttl == 0 {
-		return // не кешируем без TTL
+		if !isNegative {
+			return // положительный ответ без TTL — не кешируем
+		}
+		ttl = negativeTTL
 	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -78,6 +93,18 @@ func minTTL(msg *dns.Msg) uint32 {
 	for _, rr := range msg.Answer {
 		if min == 0 || rr.Header().Ttl < min {
 			min = rr.Header().Ttl
+		}
+	}
+	// Для отрицательных ответов берём TTL из SOA записи (если есть)
+	for _, rr := range msg.Ns {
+		if soa, ok := rr.(*dns.SOA); ok {
+			soaTTL := soa.Minttl
+			if soaTTL > 3600 {
+				soaTTL = 3600 // cap на 1 час
+			}
+			if min == 0 || soaTTL < min {
+				min = soaTTL
+			}
 		}
 	}
 	return min

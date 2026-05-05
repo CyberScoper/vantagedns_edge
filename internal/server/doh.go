@@ -1,0 +1,106 @@
+package server
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/miekg/dns"
+	"go.uber.org/zap"
+
+	"github.com/CyberScoper/vantagedns-server/edge/internal/config"
+)
+
+// HandlerFunc — общий обработчик DNS-запроса от любого транспорта.
+// Реализация в server/handler.go.
+type HandlerFunc func(ctx context.Context, configID string, req *dns.Msg) *dns.Msg
+
+type DoHServer struct {
+	cfg     config.DoHConfig
+	handle  HandlerFunc
+	logger  *zap.Logger
+	server  *http.Server
+}
+
+func NewDoH(cfg config.DoHConfig, handle HandlerFunc, logger *zap.Logger) *DoHServer {
+	return &DoHServer{
+		cfg:    cfg,
+		handle: handle,
+		logger: logger,
+	}
+}
+
+func (s *DoHServer) Run(ctx context.Context) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.serve)
+	s.server = &http.Server{
+		Addr:              s.cfg.ListenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	s.logger.Info("DoH listening", zap.String("addr", s.cfg.ListenAddr))
+	err := s.server.ListenAndServeTLS(s.cfg.CertPath, s.cfg.KeyPath)
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		s.logger.Error("DoH listener stopped", zap.Error(err))
+	}
+}
+
+func (s *DoHServer) Shutdown() {
+	if s.server != nil {
+		_ = s.server.Shutdown(context.Background())
+	}
+}
+
+func (s *DoHServer) serve(w http.ResponseWriter, r *http.Request) {
+	configID, ok := config.ExtractFromDoHPath(r)
+	if !ok {
+		http.Error(w, "invalid config-id in path", http.StatusBadRequest)
+		return
+	}
+
+	body, err := readDoHBody(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	req := new(dns.Msg)
+	if err := req.Unpack(body); err != nil {
+		http.Error(w, "invalid DNS message", http.StatusBadRequest)
+		return
+	}
+
+	resp := s.handle(r.Context(), configID, req)
+	out, err := resp.Pack()
+	if err != nil {
+		http.Error(w, "pack response", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/dns-message")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out)
+}
+
+func readDoHBody(r *http.Request) ([]byte, error) {
+	switch r.Method {
+	case http.MethodGet:
+		dnsParam := r.URL.Query().Get("dns")
+		if dnsParam == "" {
+			return nil, errors.New("missing dns query parameter")
+		}
+		return base64.RawURLEncoding.DecodeString(dnsParam)
+	case http.MethodPost:
+		if ct := r.Header.Get("Content-Type"); ct != "application/dns-message" {
+			return nil, errors.New("unsupported Content-Type")
+		}
+		return io.ReadAll(r.Body)
+	default:
+		return nil, errors.New("method not allowed")
+	}
+}

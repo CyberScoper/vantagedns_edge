@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package vantagedns.edge.v1;
+
+option go_package = "github.com/CyberScoper/vantagedns-server/edge/pkg/proto/v1;edgev1";
+
+// QueryLogIngest — стриминговый сервис на control plane.
+// Edge шлёт батчи событий, control plane складывает в ClickHouse.
+service QueryLogIngest {
+  rpc Ingest(stream QueryEventBatch) returns (IngestAck);
+}
+
+message QueryEventBatch {
+  string node_id = 1;
+  repeated QueryEvent events = 2;
+}
+
+message QueryEvent {
+  // Микросекунды от Unix epoch — точнее чем DateTime для timeline view.
+  int64 ts_us = 1;
+  uint64 profile_id = 2;
+  string config_id = 3;
+  string qname = 4;
+  uint32 qtype = 5;
+  // 1=allowed, 2=blocked, 3=cached, 4=refused, 5=servfail
+  uint32 action = 6;
+  uint32 blocklist_id = 7;
+  string category = 8;
+  string client_country = 9;
+  string edge_node = 10;
+  uint32 resolution_ms = 11;
+  uint32 response_code = 12;
+}
+
+message IngestAck {
+  uint64 events_accepted = 1;
+}

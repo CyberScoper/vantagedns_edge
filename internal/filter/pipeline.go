@@ -1,0 +1,153 @@
+// Package filter — pipeline проверки запроса против блокировщиков и allowlist.
+//
+// Решение по запросу принимается за <10µs:
+//   1. exact-match check в custom_allowlist профиля → ALLOW
+//   2. Bloom check во всех enabled blocklist'ах профиля → возможно BLOCK
+//   3. exact-match подтверждение (Bloom может давать false positive)
+//   4. parental category check
+//   5. exact-match check в custom_blocklist → BLOCK
+//   6. иначе → ALLOW
+package filter
+
+import (
+	"strings"
+	"sync"
+
+	"github.com/bits-and-blooms/bloom/v3"
+
+	"github.com/CyberScoper/vantagedns-server/edge/internal/config"
+)
+
+type Action int
+
+const (
+	ActionAllow Action = iota
+	ActionBlock
+)
+
+// Result содержит решение пайплайна и атрибуцию.
+type Result struct {
+	Action      Action
+	BlocklistID uint32 // 0 если не сработал blocklist
+	Category    string // "ads", "trackers", "malware", "phishing", "parental", ""
+}
+
+// Blocklist — Bloom + exact-match set, hot-swapable.
+type Blocklist struct {
+	ID       uint32
+	Name     string
+	Category string
+
+	bloom *bloom.BloomFilter
+	exact map[string]struct{} // для подтверждения после Bloom hit
+}
+
+// Pipeline — все blocklist'ы и метод проверки.
+type Pipeline struct {
+	mu    sync.RWMutex
+	lists map[uint32]*Blocklist
+	store *config.Store
+}
+
+func New(store *config.Store) *Pipeline {
+	return &Pipeline{
+		lists: make(map[uint32]*Blocklist),
+		store: store,
+	}
+}
+
+// SetBlocklist atomic-замена/добавление блок-листа (hot reload из gRPC sync).
+func (p *Pipeline) SetBlocklist(b *Blocklist) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lists[b.ID] = b
+}
+
+// DeleteBlocklist удаляет blocklist по ID.
+func (p *Pipeline) DeleteBlocklist(id uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.lists, id)
+}
+
+// Check — главная функция. Вызывается на каждый DNS-запрос.
+// Возвращает решение блокировать / разрешить.
+//
+// qname приходит уже в lowercase, без trailing dot.
+func (p *Pipeline) Check(profile *config.Profile, qname string) Result {
+	qname = strings.TrimSuffix(strings.ToLower(qname), ".")
+
+	// 1. Custom allowlist всегда побеждает (override)
+	for _, d := range profile.CustomAllowlist {
+		if matchDomain(qname, d) {
+			return Result{Action: ActionAllow}
+		}
+	}
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	// 2. Curated blocklists
+	for _, blocklistID := range profile.EnabledBlocklists {
+		bl, ok := p.lists[blocklistID]
+		if !ok {
+			continue
+		}
+		if !bl.bloom.TestString(qname) {
+			continue
+		}
+		// Bloom hit — подтверждаем exact match
+		if _, hit := bl.exact[qname]; hit {
+			return Result{
+				Action:      ActionBlock,
+				BlocklistID: bl.ID,
+				Category:    bl.Category,
+			}
+		}
+		// Также проверим parent-domain match (subdomains-of-blocked)
+		if matchSubdomain(qname, bl.exact) {
+			return Result{
+				Action:      ActionBlock,
+				BlocklistID: bl.ID,
+				Category:    bl.Category,
+			}
+		}
+	}
+
+	// 3. Custom blocklist (exact match)
+	for _, d := range profile.CustomBlocklist {
+		if matchDomain(qname, d) {
+			return Result{Action: ActionBlock, Category: "custom"}
+		}
+	}
+
+	// 4. Parental categories — TODO: domain → category lookup
+	//    Sprint 4: подгружать category mapping из gRPC sync.
+
+	return Result{Action: ActionAllow}
+}
+
+// matchDomain — exact или subdomain match.
+// matchDomain("ads.example.com", "example.com") → true
+// matchDomain("notexample.com", "example.com") → false
+func matchDomain(qname, pattern string) bool {
+	pattern = strings.TrimSuffix(strings.ToLower(pattern), ".")
+	qname = strings.TrimSuffix(strings.ToLower(qname), ".")
+	if qname == pattern {
+		return true
+	}
+	return strings.HasSuffix(qname, "."+pattern)
+}
+
+// matchSubdomain проверяет, совпадает ли любой parent qname с entry в blocklist.
+// Например qname=ads.tracker.com, blocklist содержит "tracker.com" → match.
+func matchSubdomain(qname string, set map[string]struct{}) bool {
+	parts := strings.Split(qname, ".")
+	for i := 1; i < len(parts); i++ {
+		parent := strings.Join(parts[i:], ".")
+		if _, ok := set[parent]; ok {
+			return true
+		}
+	}
+	return false
+}

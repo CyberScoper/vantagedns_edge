@@ -1,0 +1,35 @@
+# vdns-edge dev config — для локальной разработки на одной машине.
+# Production-конфиг шаблонизируется через Ansible (deploy/edge/ansible/).
+
+node_id: dev-local
+region: dev
+
+server:
+  doh:
+    enabled: false   # требует TLS-cert; для dev лучше plain
+    listen_addr: ":8443"
+    cert_path: ""
+    key_path: ""
+  dot:
+    enabled: false
+    listen_addr: ":8853"
+    cert_path: ""
+    key_path: ""
+  doq:
+    enabled: false
+    listen_addr: ":8853"
+  plain:
+    enabled: true
+    listen_addr: ":1053"   # не 53 чтобы не нужны рут-права в dev
+
+resolver:
+  cache_size: 10000
+
+sync:
+  control_plane_addr: "127.0.0.1:9090"
+  client_cert_path: ""    # mTLS подключим в Sprint 3
+  client_key_path: ""
+  ca_cert_path: ""
+
+metrics:
+  listen_addr: "127.0.0.1:9100"

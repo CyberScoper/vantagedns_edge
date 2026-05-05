@@ -1,0 +1,80 @@
+syntax = "proto3";
+
+package vantagedns.edge.v1;
+
+option go_package = "github.com/CyberScoper/vantagedns-server/edge/pkg/proto/v1;edgev1";
+
+// ConfigSync — стриминговый сервис. Edge подписывается, получает snapshot
+// + дельты по мере изменений в control plane.
+service ConfigSync {
+  // Subscribe открывает долгоживущий стрим. Edge шлёт SubscribeRequest со
+  // своим node_id и текущей версией конфига; сервер первым кадром шлёт
+  // полный snapshot (или дельту если version совпадает), потом push'ит
+  // обновления по мере изменений.
+  rpc Subscribe(SubscribeRequest) returns (stream ConfigUpdate);
+
+  // Heartbeat — однократный RPC, edge репортит локальную статистику.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+}
+
+message SubscribeRequest {
+  string node_id = 1;        // "hel" / "vie" / ...
+  string node_version = 2;   // semver build vdns-edge
+  uint64 last_known_version = 3;  // если 0 — полный snapshot
+}
+
+message ConfigUpdate {
+  uint64 version = 1;
+
+  // Полный snapshot — отправляется единожды при подключении или при
+  // version-mismatch. Все остальные сообщения — дельты.
+  Snapshot snapshot = 2;
+
+  // Profile-уровень дельты
+  repeated Profile profile_upserts = 3;
+  repeated string profile_deletes = 4;  // by config_id
+
+  // Blocklist-уровень дельты (Bloom + exact list)
+  repeated Blocklist blocklist_upserts = 5;
+  repeated uint32 blocklist_deletes = 6;
+}
+
+message Snapshot {
+  uint64 version = 1;
+  repeated Profile profiles = 2;
+  repeated Blocklist blocklists = 3;
+}
+
+message Profile {
+  uint64 id = 1;
+  uint64 user_id = 2;
+  string config_id = 3;
+  repeated uint32 enabled_blocklists = 4;
+  repeated string parental_categories = 5;
+  bool block_safe_search = 6;
+  bool block_youtube_restricted = 7;
+  repeated string custom_blocklist = 8;
+  repeated string custom_allowlist = 9;
+  uint32 log_retention_days = 10;
+}
+
+message Blocklist {
+  uint32 id = 1;
+  string name = 2;
+  string category = 3;
+  bytes bloom_bytes = 4;
+  repeated string domains = 5;
+}
+
+message HeartbeatRequest {
+  string node_id = 1;
+  double qps = 2;
+  uint64 mem_bytes = 3;
+  double cache_hit_rate = 4;
+  uint32 profiles_count = 5;
+  uint64 config_version = 6;
+}
+
+message HeartbeatResponse {
+  uint64 latest_config_version = 1;
+}

@@ -16,12 +16,24 @@ import (
 // EdgeConfig — статичный конфиг ноды (не путать с user-profile).
 // Загружается из /etc/vdns-edge/config.yaml.
 type EdgeConfig struct {
-	NodeID   string         `yaml:"node_id"`   // "hel" / "vie" / ...
-	Region   string         `yaml:"region"`    // "EU-North" / ...
-	Server   ServerConfig   `yaml:"server"`
-	Resolver ResolverConfig `yaml:"resolver"`
-	Sync     SyncConfig     `yaml:"sync"`
-	Metrics  MetricsConfig  `yaml:"metrics"`
+	NodeID    string          `yaml:"node_id"` // "hel" / "vie" / ...
+	Region    string          `yaml:"region"`  // "EU-North" / ...
+	Server    ServerConfig    `yaml:"server"`
+	Resolver  ResolverConfig  `yaml:"resolver"`
+	Sync      SyncConfig      `yaml:"sync"`
+	Metrics   MetricsConfig   `yaml:"metrics"`
+	Bootstrap BootstrapConfig `yaml:"bootstrap"`
+}
+
+// BootstrapConfig — для standalone/MVP-режима. На production все профили и
+// блок-листы приходят из control plane по gRPC, bootstrap.enabled=false.
+type BootstrapConfig struct {
+	Enabled               bool     `yaml:"enabled"`
+	ConfigID              string   `yaml:"config_id"`         // 8 chars
+	EnabledBlocklists     []uint32 `yaml:"enabled_blocklists"` // [1, 2, 3]
+	CustomBlocklist       []string `yaml:"custom_blocklist"`
+	CustomAllowlist       []string `yaml:"custom_allowlist"`
+	LoadDefaultBlocklists bool     `yaml:"load_default_blocklists"` // download OISD/SB/AdGuard на старте
 }
 
 type ServerConfig struct {
@@ -53,10 +65,14 @@ type DoQConfig struct {
 type PlainConfig struct {
 	Enabled    bool   `yaml:"enabled"`
 	ListenAddr string `yaml:"listen_addr"` // ":53"
+	// DefaultConfigID — Plain DNS не несёт config-id в протоколе.
+	// Все запросы на :53 идут под этим профилем. Для self-host или MVP smoke.
+	DefaultConfigID string `yaml:"default_config_id"`
 }
 
 type ResolverConfig struct {
-	CacheSize int `yaml:"cache_size"` // entries
+	CacheSize int      `yaml:"cache_size"` // entries
+	Upstreams []string `yaml:"upstreams"`  // ["127.0.0.1:5353", "1.1.1.1:53"]
 }
 
 type SyncConfig struct {

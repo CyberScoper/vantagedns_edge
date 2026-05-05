@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"go.uber.org/zap"
 
 	"github.com/CyberScoper/vantagedns-server/edge/internal/filter"
 	"github.com/CyberScoper/vantagedns-server/edge/internal/log"
@@ -68,7 +69,7 @@ func (s *Server) handle(ctx context.Context, configID string, req *dns.Msg) *dns
 	// 3. Recursive resolution
 	answer, took, err := s.resolver.Resolve(ctx, q)
 	if err != nil {
-		s.logger.Warn("resolve failed", "qname", qname, "err", err)
+		s.logger.Warn("resolve failed", zap.String("qname", qname), zap.Error(err))
 		resp.Rcode = dns.RcodeServerFailure
 		s.shipper.Push(log.Event{
 			Ts:           time.Now(),

@@ -30,11 +30,12 @@ func NewPlain(cfg config.PlainConfig, handle HandlerFunc, logger *zap.Logger) *P
 
 func (s *PlainServer) Run(ctx context.Context) {
 	mux := dns.NewServeMux()
+	defaultConfigID := s.cfg.DefaultConfigID
+	if defaultConfigID == "" {
+		defaultConfigID = "default0"
+	}
 	mux.HandleFunc(".", func(w dns.ResponseWriter, req *dns.Msg) {
-		// Plain DNS не несёт config-id — используем default config из ENV.
-		// На production это либо disabled, либо routes к default fallback profile.
-		configID := "default0" // 8 chars; можно сделать конфигурируемым
-		resp := s.handle(ctx, configID, req)
+		resp := s.handle(ctx, defaultConfigID, req)
 		_ = w.WriteMsg(resp)
 	})
 

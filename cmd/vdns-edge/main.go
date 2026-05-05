@@ -2,8 +2,8 @@
 //
 // Один статический бинарник на каждой из 10 нод.
 // Принимает DoH (HTTPS), DoT (TLS), DoQ (QUIC), Plain (UDP/TCP).
-// Резолвит запрос рекурсивно (своя реализация), фильтрует по
-// Bloom-filter blocklist'ам, пушит query log в control plane.
+// Форвардит запрос к локальному unbound, фильтрует через Bloom-filter
+// blocklist'ы, async-шипит query log в control plane.
 package main
 
 import (
@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/spf13/pflag"
 	"go.uber.org/zap"
@@ -59,30 +60,48 @@ func main() {
 	// Local config store — гидрируется из gRPC sync stream
 	store := config.NewStore()
 
+	// MVP: hardcoded test-профиль "test1234" с включёнными блок-листами.
+	// В production это приходит из control plane через gRPC.
+	if cfg.Bootstrap.Enabled {
+		bootstrapProfile(store, cfg.Bootstrap)
+		logger.Info("bootstrap profile loaded", zap.String("config_id", cfg.Bootstrap.ConfigID))
+	}
+
 	// Bloom-filter blocklists, hot-loaded из sync stream
 	filterPipe := filter.New(store)
 
-	// Recursive resolver with in-memory cache
+	// MVP: на старте скачиваем default-источники синхронно (15-30 секунд).
+	// В production — приходят через gRPC, без сетевого запроса на старте.
+	if cfg.Bootstrap.LoadDefaultBlocklists {
+		loadDefaultBlocklists(ctx, filterPipe, logger)
+	}
+
+	// Forwarding-resolver к unbound + fallback
 	rec, err := resolver.New(cfg.Resolver)
 	if err != nil {
 		logger.Fatal("init resolver", zap.Error(err))
 	}
 
-	// Async query log shipper — буфер + batch send to control plane
+	// Async query log shipper
 	shipper := log.NewShipper(cfg.Sync.ControlPlaneAddr, logger)
 
-	// gRPC client → control plane: получаем config snapshot + дельты
+	// gRPC client → control plane (Sprint 3)
 	syncer := sync.NewClient(cfg.Sync, store, filterPipe, logger)
 	go syncer.Run(ctx)
 
 	// Prometheus metrics на :9100
 	go metrics.Serve(cfg.Metrics.ListenAddr, logger)
 
-	// DNS listeners — DoH, DoT, DoQ, Plain
+	// DNS listeners
 	srv := server.New(cfg.Server, store, filterPipe, rec, shipper, logger)
 	if err := srv.Start(ctx); err != nil {
 		logger.Fatal("start servers", zap.Error(err))
 	}
+
+	logger.Info("vdns-edge ready",
+		zap.Int("profiles", store.Count()),
+		zap.Strings("upstreams", cfg.Resolver.Upstreams),
+	)
 
 	// Graceful shutdown
 	sigCh := make(chan os.Signal, 1)
@@ -94,4 +113,40 @@ func main() {
 	srv.Shutdown()
 	shipper.Flush()
 	logger.Info("vdns-edge stopped cleanly")
+}
+
+func bootstrapProfile(store *config.Store, b config.BootstrapConfig) {
+	store.Set(&config.Profile{
+		ID:                1,
+		UserID:            1,
+		ConfigID:          b.ConfigID,
+		EnabledBlocklists: b.EnabledBlocklists,
+		ParentalCategories: nil,
+		BlockSafeSearch:   false,
+		CustomBlocklist:   b.CustomBlocklist,
+		CustomAllowlist:   b.CustomAllowlist,
+		LogRetentionDays:  1,
+	})
+}
+
+func loadDefaultBlocklists(ctx context.Context, pipe *filter.Pipeline, logger *zap.Logger) {
+	for _, src := range filter.DefaultSources {
+		start := time.Now()
+		bctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		bl, err := filter.FetchAndBuild(bctx, src, 0.001)
+		cancel()
+		if err != nil {
+			logger.Warn("blocklist fetch failed",
+				zap.String("name", src.Name),
+				zap.Error(err),
+			)
+			continue
+		}
+		pipe.SetBlocklist(bl)
+		logger.Info("blocklist loaded",
+			zap.String("name", src.Name),
+			zap.Uint32("id", src.ID),
+			zap.Duration("took", time.Since(start)),
+		)
+	}
 }

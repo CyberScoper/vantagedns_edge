@@ -1,13 +1,23 @@
-// Package resolver — рекурсивный DNS-резолвер.
+// Package resolver — forwarding-резолвер.
 //
-// Логика iteratively-querying от root → TLD → authoritative NS, как делают
-// 1.1.1.1 / unbound. На старте — простая реализация, ~30ms p99 в EU.
-// В Sprint 7+ можно поменять на embedded unbound через subprocess если упрёмся.
+// Strategy: vdns-edge форвардит запросы к локальному unbound (sidecar контейнер
+// на той же ноде), который и делает реальную рекурсию. Это паттерн NextDNS:
+// edge service занимается auth/filter/log, а реальное разрешение делает
+// production-grade recursive resolver.
+//
+// Преимущества:
+//   - unbound battle-tested, DNSSEC-validating, RFC-compliant
+//   - меньше surface для багов в нашем коде
+//   - resolver package изолирован → легко swap на own implementation позже
+//
+// Если unbound недоступен — fallback на configured upstream (1.1.1.1/9.9.9.9).
 package resolver
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -15,93 +25,121 @@ import (
 	"github.com/CyberScoper/vantagedns-server/edge/internal/config"
 )
 
+// Resolver — DNS-resolver, форвардит к upstream'ам с fallback chain.
 type Resolver struct {
-	cache *Cache
-	roots []string // root nameserver IPs, e.g. "198.41.0.4:53" (a.root-servers.net)
+	upstreams []string // ["127.0.0.1:5353", "1.1.1.1:53"]
+	cache     *Cache
+	clientUDP *dns.Client
+	clientTCP *dns.Client
+
+	// Простая статистика
+	mu        sync.Mutex
+	hits      uint64
+	misses    uint64
+	upErrors  uint64
 }
 
 func New(cfg config.ResolverConfig) (*Resolver, error) {
+	upstreams := cfg.Upstreams
+	if len(upstreams) == 0 {
+		// Дефолт: локальный unbound, fallback на public DNS
+		upstreams = []string{"127.0.0.1:5353", "1.1.1.1:53", "9.9.9.9:53"}
+	}
 	cache, err := NewCache(cfg.CacheSize)
 	if err != nil {
 		return nil, err
 	}
 	return &Resolver{
-		cache: cache,
-		roots: rootHints(),
+		upstreams: upstreams,
+		cache:     cache,
+		clientUDP: &dns.Client{Net: "udp", Timeout: 2 * time.Second},
+		clientTCP: &dns.Client{Net: "tcp", Timeout: 4 * time.Second},
 	}, nil
 }
 
-// Resolve — главный публичный метод. Вызывается из server-listeners.
-// Возвращает готовый dns.Msg для возврата клиенту.
+// Resolve — главный публичный метод. Cache-aware форвардинг.
 func (r *Resolver) Resolve(ctx context.Context, q dns.Question) (*dns.Msg, time.Duration, error) {
 	start := time.Now()
 
 	// 1. Cache lookup
 	if msg, hit := r.cache.Get(q); hit {
+		r.bump(&r.hits)
 		return msg, time.Since(start), nil
 	}
+	r.bump(&r.misses)
 
-	// 2. Iterative resolution
-	msg, err := r.iterative(ctx, q, r.roots)
+	// 2. Forward к upstream'ам в порядке приоритета
+	msg, err := r.forward(ctx, q)
 	if err != nil {
-		return nil, time.Since(start), fmt.Errorf("iterative: %w", err)
+		r.bump(&r.upErrors)
+		return nil, time.Since(start), err
 	}
 
-	// 3. Cache write
-	r.cache.Set(q, msg)
+	// 3. Cache write (только если ответ не truncated)
+	if !msg.Truncated {
+		r.cache.Set(q, msg)
+	}
 
 	return msg, time.Since(start), nil
 }
 
-// iterative — упрощённая итеративная резолюция. Реальный вариант должен
-// уметь: chase CNAME, follow NS referrals, validate глубину, retry на TIMEOUT,
-// minimise QNAME (RFC 7816). Здесь skeleton, доработать в Sprint 2-3.
-func (r *Resolver) iterative(ctx context.Context, q dns.Question, servers []string) (*dns.Msg, error) {
-	c := &dns.Client{
-		Net:     "udp",
-		Timeout: 2 * time.Second,
-	}
+// forward — посылает запрос upstream'ам в порядке fallback chain.
+// Первый отвечающий выигрывает. UDP сначала, TCP при truncated.
+func (r *Resolver) forward(ctx context.Context, q dns.Question) (*dns.Msg, error) {
+	m := new(dns.Msg)
+	m.SetQuestion(q.Name, q.Qtype)
+	m.RecursionDesired = true
+	m.SetEdns0(4096, true) // EDNS0 + DNSSEC OK
 
-	for _, s := range servers {
-		m := new(dns.Msg)
-		m.SetQuestion(q.Name, q.Qtype)
-		m.RecursionDesired = false
-
+	var lastErr error
+	for _, up := range r.upstreams {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
 		}
 
-		resp, _, err := c.ExchangeContext(ctx, m, s)
+		resp, _, err := r.clientUDP.ExchangeContext(ctx, m, up)
 		if err != nil {
+			lastErr = err
 			continue
 		}
-		if resp.Rcode == dns.RcodeSuccess && len(resp.Answer) > 0 {
-			return resp, nil
-		}
-		// Got referral (NS records in Authority section) — recurse
-		if len(resp.Ns) > 0 {
-			referrals := extractReferralIPs(resp)
-			if len(referrals) > 0 {
-				return r.iterative(ctx, q, referrals)
+
+		// Truncated → retry over TCP с тем же upstream
+		if resp.Truncated {
+			respTCP, _, errTCP := r.clientTCP.ExchangeContext(ctx, m, up)
+			if errTCP == nil {
+				return respTCP, nil
 			}
+			// TCP не сработал, попробуем следующий upstream
+			lastErr = errTCP
+			continue
 		}
-		if resp.Rcode == dns.RcodeNameError {
-			return resp, nil
-		}
+
+		return resp, nil
 	}
 
-	return nil, fmt.Errorf("no answer from any server")
+	if lastErr == nil {
+		lastErr = errors.New("no upstreams configured")
+	}
+	return nil, fmt.Errorf("all upstreams failed: %w", lastErr)
 }
 
-// extractReferralIPs вытягивает IPv4-адреса NS из Additional секции ответа.
-func extractReferralIPs(resp *dns.Msg) []string {
-	out := make([]string, 0, len(resp.Extra))
-	for _, rr := range resp.Extra {
-		if a, ok := rr.(*dns.A); ok {
-			out = append(out, a.A.String()+":53")
-		}
-	}
-	return out
+// Stats — текущие cache hit rate и ошибки. Снимается в metrics.
+type Stats struct {
+	Hits     uint64
+	Misses   uint64
+	UpErrors uint64
+}
+
+func (r *Resolver) Stats() Stats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return Stats{Hits: r.hits, Misses: r.misses, UpErrors: r.upErrors}
+}
+
+func (r *Resolver) bump(p *uint64) {
+	r.mu.Lock()
+	*p++
+	r.mu.Unlock()
 }

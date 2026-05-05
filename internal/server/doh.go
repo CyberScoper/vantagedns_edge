@@ -42,8 +42,19 @@ func (s *DoHServer) Run(ctx context.Context) {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	s.logger.Info("DoH listening", zap.String("addr", s.cfg.ListenAddr))
-	err := s.server.ListenAndServeTLS(s.cfg.CertPath, s.cfg.KeyPath)
+	plainMode := s.cfg.CertPath == "" || s.cfg.KeyPath == ""
+	s.logger.Info("DoH listening",
+		zap.String("addr", s.cfg.ListenAddr),
+		zap.Bool("plain_http", plainMode),
+	)
+
+	var err error
+	if plainMode {
+		// nginx (или другой reverse proxy) терминирует TLS, на нас идёт plain HTTP.
+		err = s.server.ListenAndServe()
+	} else {
+		err = s.server.ListenAndServeTLS(s.cfg.CertPath, s.cfg.KeyPath)
+	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		s.logger.Error("DoH listener stopped", zap.Error(err))
 	}

@@ -92,6 +92,7 @@ func main() {
 	// gRPC client → control plane (Sprint 3)
 	syncer := sync.NewClient(cfg.Sync, store, filterPipe, logger)
 	go syncer.Run(ctx)
+	go syncer.RunStream(ctx) // SSE push-режим параллельно с poll
 
 	// Prometheus metrics на :9100
 	go metrics.Serve(cfg.Metrics.ListenAddr, logger)

@@ -68,14 +68,14 @@ func (s *Server) handle(ctx context.Context, configID string, req *dns.Msg) *dns
 			Action:       "blocked",
 			BlocklistID:  r.BlocklistID,
 			Category:     r.Category,
-			ResolutionMs: uint16(time.Since(start).Milliseconds()),
+			ResolutionMs: msFromDuration(time.Since(start)),
 			ResponseCode: dns.RcodeSuccess,
 		})
 		return resp
 	}
 
 	// 3. Recursive resolution
-	answer, took, err := s.resolver.Resolve(ctx, q)
+	answer, took, cached, err := s.resolver.Resolve(ctx, q)
 	if err != nil {
 		s.logger.Warn("resolve failed", zap.String("qname", qname), zap.Error(err))
 		resp.Rcode = dns.RcodeServerFailure
@@ -86,7 +86,7 @@ func (s *Server) handle(ctx context.Context, configID string, req *dns.Msg) *dns
 			Qname:        qname,
 			Qtype:        q.Qtype,
 			Action:       "servfail",
-			ResolutionMs: uint16(took.Milliseconds()),
+			ResolutionMs: msFromDuration(took),
 			ResponseCode: dns.RcodeServerFailure,
 		})
 		return resp
@@ -98,17 +98,38 @@ func (s *Server) handle(ctx context.Context, configID string, req *dns.Msg) *dns
 	resp.Extra = answer.Extra
 	resp.Rcode = answer.Rcode
 
+	action := "allowed"
+	if cached {
+		action = "cached"
+	}
 	s.shipper.Push(log.Event{
 		Ts:           time.Now(),
 		ProfileID:    profile.ID,
 		ConfigID:     configID,
 		Qname:        qname,
 		Qtype:        q.Qtype,
-		Action:       "allowed",
-		ResolutionMs: uint16(took.Milliseconds()),
+		Action:       action,
+		ResolutionMs: msFromDuration(took),
 		ResponseCode: uint8(answer.Rcode),
 	})
 	return resp
+}
+
+// msFromDuration — корректное округление длительности в мс. Sub-ms запросы
+// (cache hits) показываем как 1ms вместо 0, чтобы UI не вводил в заблуждение
+// "ping=0?". uint16 max 65535ms — для совсем медленных recurses обрезаем.
+func msFromDuration(d time.Duration) uint16 {
+	if d <= 0 {
+		return 0
+	}
+	ms := d.Microseconds() / 1000
+	if ms == 0 {
+		return 1
+	}
+	if ms > 65535 {
+		return 65535
+	}
+	return uint16(ms)
 }
 
 // applyBlock пишет в resp "domain заблокирован" — стандартный NextDNS-pattern.

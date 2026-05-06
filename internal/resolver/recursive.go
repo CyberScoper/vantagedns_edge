@@ -59,13 +59,15 @@ func New(cfg config.ResolverConfig) (*Resolver, error) {
 }
 
 // Resolve — главный публичный метод. Cache-aware форвардинг.
-func (r *Resolver) Resolve(ctx context.Context, q dns.Question) (*dns.Msg, time.Duration, error) {
+// Возвращает (msg, duration, cached, err) — cached=true означает что ответ
+// взят из локального кэша edge'а (всегда <1ms), без обращения к unbound/upstream.
+func (r *Resolver) Resolve(ctx context.Context, q dns.Question) (*dns.Msg, time.Duration, bool, error) {
 	start := time.Now()
 
 	// 1. Cache lookup
 	if msg, hit := r.cache.Get(q); hit {
 		r.hits.Add(1)
-		return msg, time.Since(start), nil
+		return msg, time.Since(start), true, nil
 	}
 	r.misses.Add(1)
 
@@ -73,7 +75,7 @@ func (r *Resolver) Resolve(ctx context.Context, q dns.Question) (*dns.Msg, time.
 	msg, err := r.forward(ctx, q)
 	if err != nil {
 		r.upErrors.Add(1)
-		return nil, time.Since(start), err
+		return nil, time.Since(start), false, err
 	}
 
 	// 3. Cache write (только если ответ не truncated)
@@ -81,7 +83,7 @@ func (r *Resolver) Resolve(ctx context.Context, q dns.Question) (*dns.Msg, time.
 		r.cache.Set(q, msg)
 	}
 
-	return msg, time.Since(start), nil
+	return msg, time.Since(start), false, nil
 }
 
 // forward — посылает запрос upstream'ам в порядке fallback chain.

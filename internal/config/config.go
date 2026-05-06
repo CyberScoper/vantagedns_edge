@@ -62,6 +62,8 @@ type DoTConfig struct {
 type DoQConfig struct {
 	Enabled    bool   `yaml:"enabled"`
 	ListenAddr string `yaml:"listen_addr"`
+	CertPath   string `yaml:"cert_path"`
+	KeyPath    string `yaml:"key_path"`
 }
 
 type PlainConfig struct {

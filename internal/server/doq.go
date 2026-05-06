@@ -1,0 +1,152 @@
+// Package server — DoQ (DNS-over-QUIC, RFC 9250) listener.
+//
+// Sprint 7. Ожидаемый use case — мобильные клиенты, где QUIC латенция
+// заметно ниже DoT (0-RTT resumption + меньше handshake round-trip).
+//
+// RFC 9250 specifics:
+//   - ALPN: "doq"
+//   - один request/response per QUIC stream (stream закрывается после ответа)
+//   - 2-byte length prefix (как DoT/Plain TCP), а не raw datagram
+//   - config-id извлекается из SNI host'а (тот же helper, что DoT)
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"io"
+	"time"
+
+	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go"
+	"go.uber.org/zap"
+
+	"github.com/CyberScoper/vantagedns-server/edge/internal/config"
+)
+
+const doqALPN = "doq"
+
+type DoQServer struct {
+	cfg      config.DoQConfig
+	handle   HandlerFunc
+	logger   *zap.Logger
+	listener *quic.Listener
+}
+
+func NewDoQ(cfg config.DoQConfig, handle HandlerFunc, logger *zap.Logger) *DoQServer {
+	return &DoQServer{cfg: cfg, handle: handle, logger: logger}
+}
+
+func (s *DoQServer) Run(ctx context.Context) {
+	cert, err := tls.LoadX509KeyPair(s.cfg.CertPath, s.cfg.KeyPath)
+	if err != nil {
+		s.logger.Error("DoQ load TLS cert", zap.Error(err))
+		return
+	}
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13, // QUIC требует TLS 1.3
+		NextProtos:   []string{doqALPN},
+	}
+	quicCfg := &quic.Config{
+		MaxIdleTimeout:        30 * time.Second,
+		MaxIncomingStreams:    100,
+		MaxIncomingUniStreams: -1, // не используем uni-streams в DoQ
+		KeepAlivePeriod:       15 * time.Second,
+		Allow0RTT:             true,
+	}
+
+	ln, err := quic.ListenAddr(s.cfg.ListenAddr, tlsCfg, quicCfg)
+	if err != nil {
+		s.logger.Error("DoQ listen", zap.Error(err))
+		return
+	}
+	s.listener = ln
+
+	s.logger.Info("DoQ listening", zap.String("addr", s.cfg.ListenAddr))
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		conn, err := ln.Accept(ctx)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, quic.ErrServerClosed) {
+				return
+			}
+			continue
+		}
+		go s.handleConn(ctx, conn)
+	}
+}
+
+func (s *DoQServer) Shutdown() {
+	if s.listener != nil {
+		_ = s.listener.Close()
+	}
+}
+
+func (s *DoQServer) handleConn(ctx context.Context, conn *quic.Conn) {
+	defer conn.CloseWithError(0, "")
+
+	configID, ok := config.ExtractFromDoTSNI(conn.ConnectionState().TLS.ServerName)
+	if !ok {
+		_ = conn.CloseWithError(2, "missing config-id in SNI") // DoQ_PROTOCOL_ERROR-ish
+		return
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		stream, err := conn.AcceptStream(ctx)
+		if err != nil {
+			return
+		}
+		go s.handleStream(ctx, configID, stream)
+	}
+}
+
+func (s *DoQServer) handleStream(ctx context.Context, configID string, stream *quic.Stream) {
+	defer stream.Close()
+
+	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
+
+	// RFC 9250 §4.2 — 2-byte length prefix
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
+		return
+	}
+	size := binary.BigEndian.Uint16(lenBuf[:])
+	if size == 0 || size > 4096 {
+		return
+	}
+	buf := make([]byte, size)
+	if _, err := io.ReadFull(stream, buf); err != nil {
+		return
+	}
+
+	req := new(dns.Msg)
+	if err := req.Unpack(buf); err != nil {
+		return
+	}
+	// RFC 9250 §4.2.1 — Message ID MUST be 0 в DoQ
+	req.Id = 0
+
+	resp := s.handle(ctx, configID, req)
+	resp.Id = 0
+	out, err := resp.Pack()
+	if err != nil {
+		return
+	}
+	var lenOut [2]byte
+	binary.BigEndian.PutUint16(lenOut[:], uint16(len(out)))
+	_ = stream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, _ = stream.Write(lenOut[:])
+	_, _ = stream.Write(out)
+}

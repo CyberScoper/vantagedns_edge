@@ -26,8 +26,8 @@ type Server struct {
 
 	doh   *DoHServer
 	dot   *DoTServer
+	doq   *DoQServer
 	plain *PlainServer
-	// doq is wired in Sprint 6+
 }
 
 func New(
@@ -54,6 +54,9 @@ func New(
 	if cfg.DoT.Enabled {
 		s.dot = NewDoT(cfg.DoT, s.handle, logger)
 	}
+	if cfg.DoQ.Enabled {
+		s.doq = NewDoQ(cfg.DoQ, s.handle, logger)
+	}
 	if cfg.Plain.Enabled {
 		s.plain = NewPlain(cfg.Plain, s.handle, logger)
 	}
@@ -67,6 +70,9 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.dot != nil {
 		go s.dot.Run(ctx)
 	}
+	if s.doq != nil {
+		go s.doq.Run(ctx)
+	}
 	if s.plain != nil {
 		go s.plain.Run(ctx)
 	}
@@ -79,6 +85,9 @@ func (s *Server) Shutdown() {
 	}
 	if s.dot != nil {
 		s.dot.Shutdown()
+	}
+	if s.doq != nil {
+		s.doq.Shutdown()
 	}
 	if s.plain != nil {
 		s.plain.Shutdown()

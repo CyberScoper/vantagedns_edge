@@ -101,6 +101,10 @@ func (s *Server) handle(ctx context.Context, configID string, req *dns.Msg) *dns
 	action := "allowed"
 	if cached {
 		action = "cached"
+	} else if took < 5*time.Millisecond {
+		// Edge cache miss, но upstream Unbound отдал из своего кэша.
+		// Юзеру это та же скорость — отделять смысла нет, помечаем как cached.
+		action = "cached"
 	}
 	s.shipper.Push(log.Event{
 		Ts:           time.Now(),

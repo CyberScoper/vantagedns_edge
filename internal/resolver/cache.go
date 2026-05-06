@@ -59,16 +59,30 @@ func (c *Cache) Set(q dns.Question, msg *dns.Msg) {
 	// Без negative cache каждый запрос несуществующего домена проходит
 	// до upstream resolver, что позволяет исчерпать ресурсы через поток
 	// случайных несуществующих поддоменов.
-	const negativeTTL uint32 = 60 // секунды
-	isNegative := msg.Rcode == dns.RcodeNameError || // NXDOMAIN
-		msg.Rcode == dns.RcodeServerFailure || // SERVFAIL
-		(msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0) // пустой ответ (NODATA)
+	const (
+		negativeTTL uint32 = 60 // NXDOMAIN / NODATA — реально несуществующие
+		servfailTTL uint32 = 5  // SERVFAIL — может быть transient upstream issue,
+		// долго кешировать = ломать юзеру нормальные домены при глюке (c-3 fix)
+	)
+	isNXDomain := msg.Rcode == dns.RcodeNameError
+	isServfail := msg.Rcode == dns.RcodeServerFailure
+	isNoData := msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0
+	isNegative := isNXDomain || isServfail || isNoData
 
 	if ttl == 0 {
 		if !isNegative {
 			return // положительный ответ без TTL — не кешируем
 		}
-		ttl = negativeTTL
+		if isServfail {
+			ttl = servfailTTL
+		} else {
+			ttl = negativeTTL
+		}
+	}
+	// Даже если SERVFAIL пришёл с не-нулевым TTL — capим коротким, чтобы
+	// transient upstream issue не зависал на минуту.
+	if isServfail && ttl > servfailTTL {
+		ttl = servfailTTL
 	}
 
 	c.mu.Lock()

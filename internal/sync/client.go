@@ -34,6 +34,11 @@ type negEntry struct {
 // к control plane → Thundering Herd / amplification DoS на backend.
 const negativeCacheTTL = 60 * time.Second
 
+// P-6: cap negative cache size. Без лимита атакующий шлёт миллион случайных
+// config_id и насилует RAM edge'а. При переполнении дропаем expired-первыми,
+// если все валидны — random eviction.
+const negativeCacheMaxSize = 100_000
+
 type Client struct {
 	cfg      config.SyncConfig
 	store    *config.Store
@@ -73,6 +78,26 @@ func (c *Client) isNegativelyCached(configID string) bool {
 func (c *Client) setNegativeCache(configID string) {
 	c.negMu.Lock()
 	defer c.negMu.Unlock()
+	// P-6: при переполнении сначала чистим expired, потом random-evict.
+	if len(c.negMap) >= negativeCacheMaxSize {
+		now := time.Now()
+		for k, v := range c.negMap {
+			if now.After(v.expires) {
+				delete(c.negMap, k)
+			}
+		}
+		// Если всё ещё переполнено — drop random ~10% (map iteration order — random).
+		if len(c.negMap) >= negativeCacheMaxSize {
+			toDrop := negativeCacheMaxSize / 10
+			for k := range c.negMap {
+				if toDrop == 0 {
+					break
+				}
+				delete(c.negMap, k)
+				toDrop--
+			}
+		}
+	}
 	c.negMap[configID] = negEntry{expires: time.Now().Add(negativeCacheTTL)}
 }
 

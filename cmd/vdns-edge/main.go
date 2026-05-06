@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/getsentry/sentry-go"
 	"github.com/spf13/pflag"
 	"go.uber.org/zap"
 
@@ -53,6 +54,28 @@ func main() {
 		zap.String("node_id", cfg.NodeID),
 		zap.String("region", cfg.Region),
 	)
+
+	// Sentry — error monitoring. Молча работает в no-op режиме если DSN пуст.
+	if cfg.Sentry.DSN != "" {
+		if err := sentry.Init(sentry.ClientOptions{
+			Dsn:              cfg.Sentry.DSN,
+			Environment:      cfg.Sentry.Environment,
+			Release:          "vdns-edge@" + version,
+			TracesSampleRate: cfg.Sentry.TracesSampleRate,
+			ServerName:       cfg.NodeID,
+			BeforeSend: func(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
+				event.Tags["node_id"] = cfg.NodeID
+				event.Tags["region"] = cfg.Region
+				return event
+			},
+		}); err != nil {
+			logger.Warn("sentry init failed", zap.Error(err))
+		} else {
+			logger.Info("sentry enabled", zap.String("env", cfg.Sentry.Environment))
+			defer sentry.Flush(2 * time.Second)
+			defer sentry.Recover()
+		}
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

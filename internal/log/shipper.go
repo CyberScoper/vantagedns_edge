@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/getsentry/sentry-go"
 	"go.uber.org/zap"
 )
 
@@ -166,6 +167,19 @@ func (s *Shipper) flush() {
 		s.logger.Warn("shipper send failed, events requeued",
 			zap.Int("events", len(batch)),
 			zap.Error(err))
+		// Sentry: только для buffer-overflow и persistent failures (не для
+		// transient retries, которые уже логируются warn'ом). Triggerим если
+		// requeue приближает буфер к maxBufferEvents — это signal degradation.
+		if len(s.buffer) > maxBufferEvents/2 {
+			sentry.WithScope(func(scope *sentry.Scope) {
+				scope.SetTag("subsystem", "shipper")
+				scope.SetContext("shipper", map[string]any{
+					"buffer_size": len(s.buffer),
+					"batch_size":  len(batch),
+				})
+				sentry.CaptureException(err)
+			})
+		}
 	}
 }
 

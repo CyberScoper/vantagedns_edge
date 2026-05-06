@@ -25,6 +25,13 @@ type EdgeConfig struct {
 	Sync      SyncConfig      `yaml:"sync"`
 	Metrics   MetricsConfig   `yaml:"metrics"`
 	Bootstrap BootstrapConfig `yaml:"bootstrap"`
+	Sentry    SentryConfig    `yaml:"sentry"`
+}
+
+type SentryConfig struct {
+	DSN              string  `yaml:"dsn"`         // пусто = disabled
+	Environment      string  `yaml:"environment"` // production / staging
+	TracesSampleRate float64 `yaml:"traces_sample_rate"`
 }
 
 // BootstrapConfig — для standalone/MVP-режима. На production все профили и

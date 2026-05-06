@@ -95,6 +95,7 @@ func (r *Resolver) forward(ctx context.Context, q dns.Question) (*dns.Msg, error
 	m.SetEdns0(4096, true) // EDNS0 + DNSSEC OK
 
 	var lastErr error
+	var lastResp *dns.Msg
 	for _, up := range r.upstreams {
 		select {
 		case <-ctx.Done():
@@ -112,14 +113,35 @@ func (r *Resolver) forward(ctx context.Context, q dns.Question) (*dns.Msg, error
 		if resp.Truncated {
 			respTCP, _, errTCP := r.clientTCP.ExchangeContext(ctx, m, up)
 			if errTCP == nil {
-				return respTCP, nil
+				resp = respTCP
+			} else {
+				// TCP не сработал, попробуем следующий upstream
+				lastErr = errTCP
+				continue
 			}
-			// TCP не сработал, попробуем следующий upstream
-			lastErr = errTCP
+		}
+
+		// SERVFAIL / REFUSED от первого upstream'а часто означает transient
+		// glitch (unbound DNSSEC validation timed out, root NS slow, etc).
+		// Не отдаём клиенту такой ответ как финальный — пробуем следующий
+		// upstream (1.1.1.1, 9.9.9.9). Если все вернут SERVFAIL — клиент
+		// всё-таки получит SERVFAIL, но шанс recovery куда выше.
+		if resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused {
+			lastErr = fmt.Errorf("upstream %s returned %s for %s",
+				up, dns.RcodeToString[resp.Rcode], q.Name)
+			// Запоминаем последний неудачный resp на случай если все upstream'ы
+			// одинаково SERVFAIL'ят — лучше отдать его, чем error.
+			lastResp = resp
 			continue
 		}
 
 		return resp, nil
+	}
+
+	// Все upstream'ы вернули SERVFAIL/REFUSED — отдаём последний такой
+	// ответ клиенту (cache.Set его всё равно подрежет до 5s TTL).
+	if lastResp != nil {
+		return lastResp, nil
 	}
 
 	if lastErr == nil {

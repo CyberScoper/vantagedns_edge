@@ -17,7 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -26,17 +26,18 @@ import (
 )
 
 // Resolver — DNS-resolver, форвардит к upstream'ам с fallback chain.
+//
+// P-8: lock-free статистика через atomic.Uint64 — никаких race condition
+// между bump() и Stats() даже без lock'а.
 type Resolver struct {
 	upstreams []string // ["127.0.0.1:5353", "1.1.1.1:53"]
 	cache     *Cache
 	clientUDP *dns.Client
 	clientTCP *dns.Client
 
-	// Простая статистика
-	mu        sync.Mutex
-	hits      uint64
-	misses    uint64
-	upErrors  uint64
+	hits     atomic.Uint64
+	misses   atomic.Uint64
+	upErrors atomic.Uint64
 }
 
 func New(cfg config.ResolverConfig) (*Resolver, error) {
@@ -63,15 +64,15 @@ func (r *Resolver) Resolve(ctx context.Context, q dns.Question) (*dns.Msg, time.
 
 	// 1. Cache lookup
 	if msg, hit := r.cache.Get(q); hit {
-		r.bump(&r.hits)
+		r.hits.Add(1)
 		return msg, time.Since(start), nil
 	}
-	r.bump(&r.misses)
+	r.misses.Add(1)
 
 	// 2. Forward к upstream'ам в порядке приоритета
 	msg, err := r.forward(ctx, q)
 	if err != nil {
-		r.bump(&r.upErrors)
+		r.upErrors.Add(1)
 		return nil, time.Since(start), err
 	}
 
@@ -133,13 +134,9 @@ type Stats struct {
 }
 
 func (r *Resolver) Stats() Stats {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return Stats{Hits: r.hits, Misses: r.misses, UpErrors: r.upErrors}
-}
-
-func (r *Resolver) bump(p *uint64) {
-	r.mu.Lock()
-	*p++
-	r.mu.Unlock()
+	return Stats{
+		Hits:     r.hits.Load(),
+		Misses:   r.misses.Load(),
+		UpErrors: r.upErrors.Load(),
+	}
 }

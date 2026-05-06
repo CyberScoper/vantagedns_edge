@@ -7,9 +7,11 @@ package log
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"sync"
 	"time"
@@ -57,6 +59,8 @@ type Shipper struct {
 	buffer []Event
 	closed bool
 
+	ctx        context.Context
+	cancel     context.CancelFunc
 	tickerStop chan struct{}
 }
 
@@ -67,6 +71,7 @@ type Config struct {
 }
 
 func NewShipper(cfg Config, logger *zap.Logger) *Shipper {
+	ctx, cancel := context.WithCancel(context.Background())
 	s := &Shipper{
 		controlURL:  cfg.ControlPlaneURL,
 		sharedToken: cfg.SharedToken,
@@ -74,6 +79,8 @@ func NewShipper(cfg Config, logger *zap.Logger) *Shipper {
 		logger:      logger,
 		http:        &http.Client{Timeout: 15 * time.Second},
 		buffer:      make([]Event, 0, batchSize),
+		ctx:         ctx,
+		cancel:      cancel,
 		tickerStop:  make(chan struct{}),
 	}
 	go s.tick()
@@ -109,6 +116,7 @@ func (s *Shipper) Flush() {
 	if !s.closed {
 		s.closed = true
 		close(s.tickerStop)
+		s.cancel()
 	}
 	s.mu.Unlock()
 	s.flush()
@@ -165,28 +173,43 @@ type ingestReq struct {
 	Events []Event `json:"events"`
 }
 
-// send выполняет POST + retry/backoff: 1s → 5s → 30s.
+// send выполняет POST + retry/backoff с jitter.
 //
-// Тело — plain JSON (не gzip): FastAPI не распаковывает Content-Encoding:gzip
-// автоматически. Sprint 5: добавим middleware на backend и включим gzip обратно.
+// P-1: gzip body (~70% экономии трафика на типичном JSON-batch).
+// P-4: jitter ±25% на backoff чтобы edge-фермa не молотила синхронно после
+//      длительного outage control plane.
+// P-12: time.After + context cancel вместо blocking sleep — Flush() мгновенно
+//      прерывает retry-цикл при graceful shutdown.
 func (s *Shipper) send(events []Event) error {
-	body, err := json.Marshal(ingestReq{Events: events})
+	plain, err := json.Marshal(ingestReq{Events: events})
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
 
+	var gzbuf bytes.Buffer
+	gz := gzip.NewWriter(&gzbuf)
+	if _, err := gz.Write(plain); err != nil {
+		return fmt.Errorf("gzip write: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		return fmt.Errorf("gzip close: %w", err)
+	}
+	body := gzbuf.Bytes()
+
 	url := s.controlURL + "/api/edge/queries"
-	backoffs := []time.Duration{1 * time.Second, 5 * time.Second, 30 * time.Second}
+	baseBackoffs := []time.Duration{1 * time.Second, 5 * time.Second, 30 * time.Second}
 
 	var lastErr error
-	for attempt, wait := range backoffs {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	for attempt, wait := range baseBackoffs {
+		reqCtx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			cancel()
 			return fmt.Errorf("new req: %w", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", "gzip")
+		req.Header.Set("Content-Length", fmt.Sprintf("%d", len(body)))
 		if s.sharedToken != "" {
 			req.Header.Set("X-Edge-Token", s.sharedToken)
 		}
@@ -200,6 +223,7 @@ func (s *Shipper) send(events []Event) error {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				s.logger.Debug("shipper sent batch",
 					zap.Int("events", len(events)),
+					zap.Int("body_bytes", len(body)),
 					zap.Int("status", resp.StatusCode),
 					zap.Int("attempt", attempt+1))
 				return nil
@@ -207,9 +231,15 @@ func (s *Shipper) send(events []Event) error {
 			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 
-		// Don't sleep after last attempt
-		if attempt < len(backoffs)-1 {
-			time.Sleep(wait)
+		// P-4: jitter ±25%. P-12: time.After + ctx.Done() вместо sleep.
+		if attempt < len(baseBackoffs)-1 {
+			jitter := time.Duration(rand.Int63n(int64(wait) / 2)) // 0..50%
+			delay := wait - wait/4 + jitter                        // 75% .. 125%
+			select {
+			case <-time.After(delay):
+			case <-s.ctx.Done():
+				return fmt.Errorf("shutdown during retry: %w", s.ctx.Err())
+			}
 		}
 	}
 	return lastErr

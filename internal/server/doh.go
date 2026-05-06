@@ -35,6 +35,13 @@ func NewDoH(cfg config.DoHConfig, handle HandlerFunc, logger *zap.Logger) *DoHSe
 
 func (s *DoHServer) Run(ctx context.Context) {
 	mux := http.NewServeMux()
+	// Health endpoint для probe-агента (см. probe/probe.py).
+	// Возвращает 200 OK всегда — probe сам валидирует unbound через DNS query.
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
 	mux.HandleFunc("/", s.serve)
 	s.server = &http.Server{
 		Addr:              s.cfg.ListenAddr,

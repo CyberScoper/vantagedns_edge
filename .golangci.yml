@@ -1,0 +1,44 @@
+# golangci-lint config — точная конфигурация какие линтеры включены.
+# Используется в .github/workflows/edge-ci.yml. Локально — golangci-lint run.
+version: "2"
+
+run:
+  timeout: 5m
+  modules-download-mode: readonly
+  go: "1.23"
+
+linters:
+  default: none
+  enable:
+    - govet         # стандартные vet-проверки
+    - staticcheck   # объединённый staticcheck + simple + stylecheck (v2)
+    - errcheck      # неoбработанные ошибки
+    - ineffassign   # неиспользуемые присваивания
+    - unused        # неиспользуемые символы
+    - misspell      # опечатки
+    - unconvert     # ненужные type-conversion'ы
+    - bodyclose     # незакрытые HTTP response body
+    - rowserrcheck  # незакрытые sql Rows
+    - sqlclosecheck # незакрытые sql Stmt/Rows
+    - gosec         # security линтер (см. exclusions ниже)
+
+  settings:
+    misspell:
+      locale: US
+    gosec:
+      excludes:
+        # G404: math/rand для jitter в shipper — non-cryptographic OK.
+        - G404
+        # G114: http.ListenAndServe в metrics.Serve — внутренний metrics endpoint.
+        - G114
+
+  exclusions:
+    paths:
+      - vendor
+    rules:
+      # Тесты — лояльно к "не закрыли body resp" и подобному.
+      - path: _test\.go
+        linters:
+          - bodyclose
+          - errcheck
+          - gosec

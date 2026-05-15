@@ -8,8 +8,8 @@ import (
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
 
-	"github.com/CyberScoper/vantagedns-server/edge/internal/filter"
-	"github.com/CyberScoper/vantagedns-server/edge/internal/log"
+	"github.com/CyberScoper/vantagedns_edge/internal/filter"
+	"github.com/CyberScoper/vantagedns_edge/internal/log"
 )
 
 // handle — общая обработка одного DNS-запроса для всех протоколов.
@@ -114,9 +114,19 @@ func (s *Server) handle(ctx context.Context, configID string, req *dns.Msg) *dns
 		Qtype:        q.Qtype,
 		Action:       action,
 		ResolutionMs: msFromDuration(took),
-		ResponseCode: uint8(answer.Rcode),
+		ResponseCode: clampRcode(answer.Rcode),
 	})
 	return resp
+}
+
+// clampRcode сужает DNS Rcode (int, EDNS даёт до 12 бит) в uint8 с
+// явным bound check. gosec (G115) флажит implicit narrowing — корректные
+// rcode'ы умещаются в 0..255, аномальные плющим в SERVFAIL (2).
+func clampRcode(rc int) uint8 {
+	if rc < 0 || rc > 255 {
+		return 2
+	}
+	return uint8(rc)
 }
 
 // msFromDuration — корректное округление длительности в мс. Sub-ms запросы

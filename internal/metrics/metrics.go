@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -46,7 +47,19 @@ func Serve(addr string, logger *zap.Logger) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
 	logger.Info("metrics listening", zap.String("addr", addr))
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	// SECURITY (G114): без таймаутов http.ListenAndServe уязвим к
+	// Slowloris — атакующий открывает соединения и тянет с чтением,
+	// исчерпывая file-descriptors. Явные таймауты + чтение header'а
+	// ограничены.
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	if err := srv.ListenAndServe(); err != nil {
 		logger.Error("metrics server", zap.Error(err))
 	}
 }

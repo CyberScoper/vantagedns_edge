@@ -9,7 +9,7 @@ import (
 
 	"github.com/miekg/dns"
 
-	"github.com/CyberScoper/vantagedns-server/edge/internal/config"
+	"github.com/CyberScoper/vantagedns_edge/internal/config"
 )
 
 // startDNSServer стартует in-process miekg/dns server на random UDP port.

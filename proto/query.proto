@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package vantagedns.edge.v1;
 
-option go_package = "github.com/CyberScoper/vantagedns-server/edge/pkg/proto/v1;edgev1";
+option go_package = "github.com/CyberScoper/vantagedns_edge/pkg/proto/v1;edgev1";
 
 // QueryLogIngest — стриминговый сервис на control plane.
 // Edge шлёт батчи событий, control plane складывает в ClickHouse.

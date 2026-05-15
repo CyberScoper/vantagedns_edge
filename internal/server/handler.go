@@ -8,8 +8,8 @@ import (
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
 
-	"github.com/CyberScoper/vantagedns-server/edge/internal/filter"
-	"github.com/CyberScoper/vantagedns-server/edge/internal/log"
+	"github.com/CyberScoper/vantagedns_edge/internal/filter"
+	"github.com/CyberScoper/vantagedns_edge/internal/log"
 )
 
 // handle — общая обработка одного DNS-запроса для всех протоколов.

@@ -6,8 +6,8 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/CyberScoper/vantagedns-server/edge/internal/config"
-	"github.com/CyberScoper/vantagedns-server/edge/internal/filter"
+	"github.com/CyberScoper/vantagedns_edge/internal/config"
+	"github.com/CyberScoper/vantagedns_edge/internal/filter"
 )
 
 func newTestClient(t *testing.T, controlPlaneURL string) *Client {

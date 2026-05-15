@@ -12,7 +12,7 @@ import (
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
 
-	"github.com/CyberScoper/vantagedns-server/edge/internal/config"
+	"github.com/CyberScoper/vantagedns_edge/internal/config"
 )
 
 type DoTServer struct {

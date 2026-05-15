@@ -1,4 +1,4 @@
-module github.com/CyberScoper/vantagedns-server/edge
+module github.com/CyberScoper/vantagedns_edge
 
 go 1.25.0
 

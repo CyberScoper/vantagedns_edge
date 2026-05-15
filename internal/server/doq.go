@@ -144,6 +144,10 @@ func (s *DoQServer) handleStream(ctx context.Context, configID string, stream *q
 	if err != nil {
 		return
 	}
+	// gosec G115: DoQ length prefix — 2 байта; ответы >65535 не выпускаем.
+	if len(out) > 0xFFFF {
+		return
+	}
 	var lenOut [2]byte
 	binary.BigEndian.PutUint16(lenOut[:], uint16(len(out)))
 	_ = stream.SetWriteDeadline(time.Now().Add(5 * time.Second))

@@ -22,7 +22,7 @@ import (
 
 	"github.com/miekg/dns"
 
-	"github.com/CyberScoper/vantagedns-server/edge/internal/config"
+	"github.com/CyberScoper/vantagedns_edge/internal/config"
 )
 
 // Resolver — DNS-resolver, форвардит к upstream'ам с fallback chain.

@@ -15,7 +15,7 @@ import (
 
 	"github.com/bits-and-blooms/bloom/v3"
 
-	"github.com/CyberScoper/vantagedns-server/edge/internal/config"
+	"github.com/CyberScoper/vantagedns_edge/internal/config"
 )
 
 type Action int

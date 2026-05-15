@@ -3,7 +3,7 @@ package filter
 import (
 	"testing"
 
-	"github.com/CyberScoper/vantagedns-server/edge/internal/config"
+	"github.com/CyberScoper/vantagedns_edge/internal/config"
 )
 
 func newProfile(allow, block []string, blocklists []uint32) *config.Profile {

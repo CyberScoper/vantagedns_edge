@@ -12,7 +12,7 @@ import (
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
 
-	"github.com/CyberScoper/vantagedns-server/edge/internal/config"
+	"github.com/CyberScoper/vantagedns_edge/internal/config"
 )
 
 type DoTServer struct {
@@ -105,6 +105,12 @@ func (s *DoTServer) handleConn(ctx context.Context, conn net.Conn) {
 		resp := s.handle(ctx, configID, req)
 		out, err := resp.Pack()
 		if err != nil {
+			return
+		}
+		// gosec G115: DNS-over-TCP length prefix — 2 байта (RFC 1035 §4.2.2).
+		// Сообщение >65535 байт никогда не должно возникнуть, но без проверки
+		// uint16(len) тихо переполнится и клиент прочитает поломанный фрейм.
+		if len(out) > 0xFFFF {
 			return
 		}
 		var lenOut [2]byte

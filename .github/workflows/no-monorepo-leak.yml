@@ -1,0 +1,43 @@
+name: no-monorepo-leak
+
+# Detects accidental monorepo history leaks into this public edge-only repo.
+# Historical context: a botched sync on 2026-05-16 briefly exposed
+# backend/frontend/landing commit messages. This guard prevents recurrence.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan commit messages for forbidden monorepo keywords
+        run: |
+          set -e
+          PATTERN='\b(backend night|fix\(backend|feat\(backend|fix\(frontend|feat\(frontend|fix\(landing|feat\(landing|polar_secret|stripe_secret|brevo_api|moneropay_webhook|valpero)\b'
+          if git log --all --format='%s%n%b' | grep -iE "$PATTERN"; then
+            echo
+            echo "Found monorepo-leak keyword in commit history."
+            echo "This public repo should contain ONLY edge resolver history."
+            echo "Upstream sync must go through scripts/sync-edge.sh (filter-repo)."
+            exit 1
+          fi
+          echo "No leak markers in commit history."
+
+      - name: Scan tracked file paths
+        run: |
+          set -e
+          FORBIDDEN=$(git ls-files | grep -vE '^(cmd/|internal/|deploy/|proto/|scripts/|\.github/|\.gitignore$|go\.mod$|go\.sum$|dev\.yaml$|README|LICENSE|\.golangci|CHANGELOG)' || true)
+          if [ -n "$FORBIDDEN" ]; then
+            echo "Non-edge file paths present:"
+            echo "$FORBIDDEN"
+            exit 1
+          fi
+          echo "All tracked files are edge-only paths."

@@ -69,6 +69,13 @@ func (s *DoTServer) Shutdown() {
 	}
 }
 
+// dotConnMaxLifetime — overall cap на TLS-соединение, поверх per-iteration
+// deadline. Без него медленный клиент, шлющий по 1 байту раз в 29s, держит
+// сокет бесконечно (per-loop SetDeadline сбрасывается на каждой итерации,
+// total-lifetime неограничен). 10 минут — щедрый запас для legit DoT-keepalive
+// (типичный — секунды); attacker не сможет тривиально удерживать FD.
+const dotConnMaxLifetime = 10 * time.Minute
+
 func (s *DoTServer) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 	tc, ok := conn.(*tls.Conn)
@@ -84,8 +91,16 @@ func (s *DoTServer) handleConn(ctx context.Context, conn net.Conn) {
 		return // дропаем — клиент не указал config-id в SNI
 	}
 
+	connDeadline := time.Now().Add(dotConnMaxLifetime)
 	for {
-		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+		// Effective deadline = min(per-iteration 30s, overall 10 min) — даже
+		// если клиент шлёт по одному байту раз в 29s, через 10 мин коннект
+		// будет принудительно закрыт.
+		iterDeadline := time.Now().Add(30 * time.Second)
+		if iterDeadline.After(connDeadline) {
+			iterDeadline = connDeadline
+		}
+		_ = conn.SetDeadline(iterDeadline)
 
 		// DoT uses 2-byte length prefix per RFC 7858 (как и Plain TCP DNS)
 		var lenBuf [2]byte

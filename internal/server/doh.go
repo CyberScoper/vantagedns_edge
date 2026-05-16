@@ -43,10 +43,19 @@ func (s *DoHServer) Run(ctx context.Context) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("/", s.serve)
+	// Полный набор HTTP-таймаутов на main DoH-сервере. ReadHeaderTimeout
+	// один (был ранее) защищает только от slow-headers; для slow-body /
+	// slow-write / idle-keepalive нужны отдельные дедлайны, иначе атакующий
+	// держит коннекты процессом, исчерпывая FD-лимит на edge-ноде. DoH —
+	// публичный endpoint на :443, единственный publicly-reachable HTTPS у
+	// edge-демона, так что Slowloris-вектор реальный.
 	s.server = &http.Server{
 		Addr:              s.cfg.ListenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	plainMode := s.cfg.CertPath == "" || s.cfg.KeyPath == ""

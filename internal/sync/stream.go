@@ -21,6 +21,15 @@ import (
 	"go.uber.org/zap"
 )
 
+// SECURITY: cap на единичный SSE-event и общий поток. Без них
+// компрометированный/MITM control plane стримит бесконечную data:-строку →
+// scanner.Buffer переполняется, либо мы аккумулируем строки в `data` без
+// границы → OOM.
+const (
+	sseMaxEventBytes = 64 * 1024
+	sseScannerBuf    = 64 * 1024
+)
+
 type streamEvent struct {
 	ConfigID string `json:"config_id"`
 	Action   string `json:"action"` // "upsert" | "delete"
@@ -86,8 +95,11 @@ func (c *Client) streamOnce(ctx context.Context, url string) error {
 	}
 
 	// SSE парсер: события разделяются "\n\n", внутри строки "event: X" и "data: Y".
+	// SECURITY: scanner.Buffer ограничен sseScannerBuf — без этого одна
+	// бесконечная строка переполняет память. io.LimitReader на body
+	// нерационален (стрим долгоживущий), поэтому ограничиваем per-line.
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 0, sseScannerBuf), sseScannerBuf)
 	var event, data string
 
 	for scanner.Scan() {
@@ -99,17 +111,22 @@ func (c *Client) streamOnce(ctx context.Context, url string) error {
 				c.handleStreamEvent(ctx, data)
 			}
 			event, data = "", ""
+		case strings.HasPrefix(line, ":"):
+			// SSE comment / keepalive — игнорим. Проверяется ДО event:/data:
+			// чтобы не давать false-positive на ":event:" (теоретически).
 		case strings.HasPrefix(line, "event:"):
 			event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 		case strings.HasPrefix(line, "data:"):
 			d := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			// SECURITY: cap общий размер data-payload одного события.
+			if len(data)+len(d)+1 > sseMaxEventBytes {
+				return fmt.Errorf("sse event exceeds %d bytes", sseMaxEventBytes)
+			}
 			if data == "" {
 				data = d
 			} else {
 				data = data + "\n" + d
 			}
-		case strings.HasPrefix(line, ":"):
-			// комментарий / ping — игнорим
 		}
 	}
 	if err := scanner.Err(); err != nil {

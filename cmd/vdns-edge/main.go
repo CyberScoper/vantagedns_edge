@@ -112,13 +112,19 @@ func main() {
 		NodeID:          cfg.NodeID,
 	}, logger)
 
-	// gRPC client → control plane (Sprint 3)
+	// gRPC client → control plane (Sprint 3).
+	//
+	// SECURITY: каждая фоновая горутина в обёртке safeGo — без recover panic
+	// в poll-loop / SSE-stream / metrics-сервере положил бы весь процесс edge
+	// (а с ним десятки тысяч активных DNS-коннектов). recover тут оправдан
+	// именно как defense-in-depth: компрометированный control plane не должен
+	// иметь право грохнуть edge через malformed payload.
 	syncer := sync.NewClient(cfg.Sync, store, filterPipe, logger)
-	go syncer.Run(ctx)
-	go syncer.RunStream(ctx) // SSE push-режим параллельно с poll
+	safeGo(logger, "syncer.Run", func() { syncer.Run(ctx) })
+	safeGo(logger, "syncer.RunStream", func() { syncer.RunStream(ctx) })
 
 	// Prometheus metrics на :9100
-	go metrics.Serve(cfg.Metrics.ListenAddr, logger)
+	safeGo(logger, "metrics.Serve", func() { metrics.Serve(cfg.Metrics.ListenAddr, logger) })
 
 	// DNS listeners
 	srv := server.New(cfg.Server, store, filterPipe, rec, shipper, syncer, logger)
@@ -143,18 +149,40 @@ func main() {
 	logger.Info("vdns-edge stopped cleanly")
 }
 
+// safeGo запускает фоновую горутину с recover. Без него panic в любой из
+// background-горутин (sync poll, SSE stream, metrics-сервер) валит весь
+// процесс — а с ним все активные DoH/DoT/DoQ-соединения на ноде.
+func safeGo(logger *zap.Logger, what string, fn func()) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error("background goroutine panic",
+					zap.String("where", what),
+					zap.Any("panic", r),
+				)
+			}
+		}()
+		fn()
+	}()
+}
+
 func bootstrapProfile(store *config.Store, b config.BootstrapConfig) {
-	store.Set(&config.Profile{
-		ID:                1,
-		UserID:            1,
-		ConfigID:          b.ConfigID,
-		EnabledBlocklists: b.EnabledBlocklists,
+	p := &config.Profile{
+		ID:                 1,
+		UserID:             1,
+		ConfigID:           b.ConfigID,
+		EnabledBlocklists:  b.EnabledBlocklists,
 		ParentalCategories: nil,
-		BlockSafeSearch:   false,
-		CustomBlocklist:   b.CustomBlocklist,
-		CustomAllowlist:   b.CustomAllowlist,
-		LogRetentionDays:  1,
-	})
+		BlockSafeSearch:    false,
+		CustomBlocklist:    b.CustomBlocklist,
+		CustomAllowlist:    b.CustomAllowlist,
+		LogRetentionDays:   1,
+	}
+	// SECURITY: без BuildSets() поля CustomAllowSet/CustomBlockSet остаются nil,
+	// и pipeline.Check() тихо пропускает любой кастомный allow/block из
+	// bootstrap-конфига — fail-open в standalone-режиме.
+	p.BuildSets()
+	store.Set(p)
 }
 
 func loadDefaultBlocklists(ctx context.Context, pipe *filter.Pipeline, logger *zap.Logger) {

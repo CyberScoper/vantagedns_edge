@@ -24,11 +24,26 @@ func (s *Server) handle(ctx context.Context, configID string, req *dns.Msg) *dns
 	resp.Authoritative = false
 	resp.RecursionAvailable = true
 
+	// SECURITY: явно отвергаем не-QUERY opcodes (UPDATE / NOTIFY / IQUERY / STATUS).
+	// Мы — recursive resolver, не auth, и не должны обслуживать dynamic-update
+	// или zone-notify запросы — каждый такой запрос на публичном :443/:853/:53
+	// это либо misconfigured клиент, либо разведка / amplification-вектор.
+	// req.Opcode хранится как 4-bit поле; QUERY == 0.
+	if req.Opcode != dns.OpcodeQuery {
+		resp.Rcode = dns.RcodeNotImplemented
+		return resp
+	}
 	if len(req.Question) == 0 {
 		resp.Rcode = dns.RcodeFormatError
 		return resp
 	}
 	q := req.Question[0]
+	// SECURITY: единственный валидный класс — IN. CH/HS — служебные
+	// (CHAOS — debug-инфа об сервере), их публиковать не должны.
+	if q.Qclass != dns.ClassINET {
+		resp.Rcode = dns.RcodeRefused
+		return resp
+	}
 	qname := strings.TrimSuffix(strings.ToLower(q.Name), ".")
 
 	// 1. Lookup профиля по config-id; если miss — lazy-fetch из control plane
@@ -143,7 +158,7 @@ func msFromDuration(d time.Duration) uint16 {
 	if ms > 65535 {
 		return 65535
 	}
-	return uint16(ms)
+	return uint16(ms) // #nosec G115 — bound-checked выше
 }
 
 // recoverGoroutine — defense-in-depth обёртка для всех handler-горутин

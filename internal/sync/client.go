@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -22,6 +23,17 @@ import (
 
 	"github.com/CyberScoper/vantagedns_edge/internal/config"
 	"github.com/CyberScoper/vantagedns_edge/internal/filter"
+)
+
+// SECURITY: жёсткие потолки на payload от control plane.
+//
+// Threat model: control plane на dev/staging иногда крутят разные люди,
+// MITM в теории возможен если SharedToken утёк. Без cap'ов скомпрометированный
+// бэкенд может прислать 4GB JSON-тело → OOM на edge. Числа подобраны под
+// реалистичный профиль: 128 KiB JSON, 50K custom-доменов на профиль.
+const (
+	maxProfileBodyBytes = 128 * 1024
+	maxCustomListLen    = 50_000
 )
 
 // negEntry — запись в negative cache (config_id которых нет в control plane).
@@ -196,6 +208,10 @@ func (c *Client) syncOne(ctx context.Context, configID string) error {
 		return fmt.Errorf("http: %w", err)
 	}
 	defer resp.Body.Close()
+	// SECURITY: bound body до maxProfileBodyBytes — без этого
+	// компрометированный/MITM control plane может прислать гигабайтный
+	// JSON, json.Decoder читает до EOF.
+	body := io.LimitReader(resp.Body, maxProfileBodyBytes+1)
 
 	if resp.StatusCode == http.StatusNotFound {
 		// Профиль удалён или никогда не существовал в control plane.
@@ -214,8 +230,25 @@ func (c *Client) syncOne(ctx context.Context, configID string) error {
 	}
 
 	var p edgeProfileResp
-	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields() // strict: schema-drift на control plane → ошибка, не молча
+	if err := dec.Decode(&p); err != nil {
 		return fmt.Errorf("decode: %w", err)
+	}
+	// SECURITY: control plane должен вернуть профиль с тем ConfigID, который
+	// мы запросили. Иначе скомпрометированный backend может подменить профиль
+	// (например, прислать профиль user_A на запрос user_B → cross-account
+	// privilege escalation в фильтрах).
+	if p.ConfigID != configID {
+		return fmt.Errorf("config_id mismatch: requested %q, got %q", configID, p.ConfigID)
+	}
+	// SECURITY: cap размеры списков. Без этого compromised control plane
+	// шлёт 10M-длинный CustomBlocklist → BuildSets() allocates 10M-entry map.
+	if len(p.CustomBlocklist) > maxCustomListLen {
+		p.CustomBlocklist = p.CustomBlocklist[:maxCustomListLen]
+	}
+	if len(p.CustomAllowlist) > maxCustomListLen {
+		p.CustomAllowlist = p.CustomAllowlist[:maxCustomListLen]
 	}
 
 	prof := &config.Profile{

@@ -1,7 +1,9 @@
 package metrics
 
 import (
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -43,7 +45,34 @@ var (
 	})
 )
 
+// SECURITY: /metrics не аутентифицирован и протекает оперативные данные
+// (cache hit rate, profile_count, латентности per upstream). Bind на 0.0.0.0
+// или публичный IP открывает это любому другому контейнеру / соседу по
+// /24. Жёстко требуем bind либо на loopback, либо на private RFC1918 IP.
+func loopbackOrPrivate(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return false
+	}
+	if strings.HasPrefix(host, "127.") || host == "localhost" || host == "::1" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
+}
+
 func Serve(addr string, logger *zap.Logger) {
+	if !loopbackOrPrivate(addr) {
+		logger.Error("metrics bind refused — must be loopback or RFC1918",
+			zap.String("addr", addr))
+		return
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
 	logger.Info("metrics listening", zap.String("addr", addr))

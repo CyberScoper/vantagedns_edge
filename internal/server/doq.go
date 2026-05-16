@@ -32,29 +32,50 @@ type DoQServer struct {
 	handle   HandlerFunc
 	logger   *zap.Logger
 	listener *quic.Listener
+	// SECURITY: глобальный cap на число одновременных DoQ-соединений
+	// (см. dot.go — та же логика goroutine-explosion).
+	connSem chan struct{}
 }
 
+const doqMaxConcurrentConns = 4096
+
+// doqMaxDNSMessage — DNS-over-QUIC сообщение. RFC 9250 не ограничивает явно,
+// но практический потолок — EDNS0 buf 4096.
+const doqMaxDNSMessage = 4096
+
 func NewDoQ(cfg config.DoQConfig, handle HandlerFunc, logger *zap.Logger) *DoQServer {
-	return &DoQServer{cfg: cfg, handle: handle, logger: logger}
+	return &DoQServer{
+		cfg:     cfg,
+		handle:  handle,
+		logger:  logger,
+		connSem: make(chan struct{}, doqMaxConcurrentConns),
+	}
 }
 
 func (s *DoQServer) Run(ctx context.Context) {
-	cert, err := tls.LoadX509KeyPair(s.cfg.CertPath, s.cfg.KeyPath)
+	cr, err := newCertReloader(s.cfg.CertPath, s.cfg.KeyPath, s.logger)
 	if err != nil {
 		s.logger.Error("DoQ load TLS cert", zap.Error(err))
 		return
 	}
+	go cr.watch(ctx)
 	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS13, // QUIC требует TLS 1.3
-		NextProtos:   []string{doqALPN},
+		GetCertificate: cr.getCertificate,
+		MinVersion:     tls.VersionTLS13, // QUIC требует TLS 1.3
+		NextProtos:     []string{doqALPN},
 	}
 	quicCfg := &quic.Config{
 		MaxIdleTimeout:        30 * time.Second,
 		MaxIncomingStreams:    100,
 		MaxIncomingUniStreams: -1, // не используем uni-streams в DoQ
 		KeepAlivePeriod:       15 * time.Second,
-		Allow0RTT:             true,
+		// SECURITY: 0-RTT в QUIC replay-safe ТОЛЬКО для идемпотентных операций.
+		// DoQ-запрос идемпотентен на DNS-уровне, но replay-нонсенс портит
+		// query-log / metering / abuse-detection: один украденный session-ticket
+		// → атакующий бесконечно реплейит "плохие" запросы, отравляя статистику
+		// и инфлируя биллинг. Стоимость replay-defence (anti-replay cache)
+		// перевешивает выигрыш ~1RTT, поэтому отключаем.
+		Allow0RTT: false,
 	}
 
 	ln, err := quic.ListenAddr(s.cfg.ListenAddr, tlsCfg, quicCfg)
@@ -79,7 +100,17 @@ func (s *DoQServer) Run(ctx context.Context) {
 			}
 			continue
 		}
-		go s.handleConn(ctx, conn)
+		// SECURITY: cap одновременных QUIC-коннектов (см. dot.go).
+		select {
+		case s.connSem <- struct{}{}:
+		default:
+			_ = conn.CloseWithError(0, "server busy")
+			continue
+		}
+		go func(c *quic.Conn) {
+			defer func() { <-s.connSem }()
+			s.handleConn(ctx, c)
+		}(conn)
 	}
 }
 
@@ -92,6 +123,14 @@ func (s *DoQServer) Shutdown() {
 func (s *DoQServer) handleConn(ctx context.Context, conn *quic.Conn) {
 	defer recoverGoroutine(s.logger, "doq.handleConn")
 	defer conn.CloseWithError(0, "")
+
+	// SECURITY: явная проверка ALPN. quic-go валидирует NextProtos, но
+	// двойная проверка снимает риск того, что будущий апгрейд библиотеки
+	// случайно ослабит ALPN-фильтрацию и DoQ-сокет начнёт принимать h3/etc.
+	if alpn := conn.ConnectionState().TLS.NegotiatedProtocol; alpn != doqALPN {
+		_ = conn.CloseWithError(2, "unexpected ALPN")
+		return
+	}
 
 	configID, ok := config.ExtractFromDoTSNI(conn.ConnectionState().TLS.ServerName)
 	if !ok {
@@ -125,7 +164,7 @@ func (s *DoQServer) handleStream(ctx context.Context, configID string, stream *q
 		return
 	}
 	size := binary.BigEndian.Uint16(lenBuf[:])
-	if size == 0 || size > 4096 {
+	if size < 12 || size > doqMaxDNSMessage {
 		return
 	}
 	buf := make([]byte, size)
@@ -151,7 +190,7 @@ func (s *DoQServer) handleStream(ctx context.Context, configID string, stream *q
 		return
 	}
 	var lenOut [2]byte
-	binary.BigEndian.PutUint16(lenOut[:], uint16(len(out)))
+	binary.BigEndian.PutUint16(lenOut[:], uint16(len(out))) // #nosec G115 — len > 0xFFFF проверено выше
 	_ = stream.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, _ = stream.Write(lenOut[:])
 	_, _ = stream.Write(out)

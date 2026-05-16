@@ -63,6 +63,12 @@ func (c *Cache) Set(q dns.Question, msg *dns.Msg) {
 		negativeTTL uint32 = 60 // NXDOMAIN / NODATA — реально несуществующие
 		servfailTTL uint32 = 5  // SERVFAIL — может быть transient upstream issue,
 		// долго кешировать = ломать юзеру нормальные домены при глюке (c-3 fix)
+		// SECURITY (cache-pollution): cap положительного TTL. Атакующий, который
+		// контролирует authoritative-зону (q*.attacker.com), может выставить
+		// TTL = 7 дней; каждый уникальный qname занимает слот пока не истечёт.
+		// Через миллион запросов он вытесняет legit-домены и держит мусор в
+		// памяти. 24h — компромисс между useful caching и attacker control.
+		maxPositiveTTL uint32 = 24 * 3600
 	)
 	isNXDomain := msg.Rcode == dns.RcodeNameError
 	isServfail := msg.Rcode == dns.RcodeServerFailure
@@ -84,15 +90,38 @@ func (c *Cache) Set(q dns.Question, msg *dns.Msg) {
 	if isServfail && ttl > servfailTTL {
 		ttl = servfailTTL
 	}
+	// SECURITY (cache-pollution): cap положительного TTL независимо от того,
+	// что прислал upstream. Без этого attacker-owned зона с TTL=1 неделя
+	// держит свои garbage-домены в нашем кэше до eviction.
+	if !isNegative && ttl > maxPositiveTTL {
+		ttl = maxPositiveTTL
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Грубое eviction если переполнили — Sprint 2 заменим на proper LRU
+	// При переполнении: сначала пытаемся убрать истёкшие записи (cheap), и
+	// только если ни одной — random-evict. Без expired-first pass случайное
+	// удаление с равной вероятностью убивает свежий legit-ответ и
+	// stale-garbage от attacker'а, что играет атакующему на руку.
 	if len(c.entries) >= c.maxSize {
-		for k := range c.entries {
-			delete(c.entries, k)
-			break
+		now := time.Now()
+		evicted := 0
+		for k, e := range c.entries {
+			if now.After(e.expires) {
+				delete(c.entries, k)
+				evicted++
+				if evicted >= 16 {
+					break
+				}
+			}
+		}
+		// Всё ещё переполнено — random evict один слот.
+		if len(c.entries) >= c.maxSize {
+			for k := range c.entries {
+				delete(c.entries, k)
+				break
+			}
 		}
 	}
 

@@ -102,7 +102,10 @@ func TestNamespaceIsVdnsEdge(t *testing.T) {
 	defer ts.Close()
 
 	QueriesTotal.WithLabelValues("doh", "allowed").Inc()
-	resp, _ := http.Get(ts.URL + "/")
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("http get: %v", err)
+	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	// HELP/TYPE lines используют polynomial namespace

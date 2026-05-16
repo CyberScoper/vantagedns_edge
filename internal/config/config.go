@@ -104,7 +104,10 @@ type MetricsConfig struct {
 }
 
 func Load(path string) (*EdgeConfig, error) {
-	b, err := os.ReadFile(path)
+	// SECURITY: path приходит из --config CLI-флага и контролируется
+	// оператором (systemd unit прописывает /etc/vdns-edge/config.yaml).
+	// Untrusted-входа нет — gosec G304 не релевантен.
+	b, err := os.ReadFile(path) // #nosec G304
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}

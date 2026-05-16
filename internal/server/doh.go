@@ -66,6 +66,15 @@ func (s *DoHServer) Run(ctx context.Context) {
 
 	var err error
 	if plainMode {
+		// SECURITY: plain HTTP DoH допустим ТОЛЬКО за reverse proxy на
+		// loopback / private. На публичном IP это означает, что DoH-запросы
+		// (которые мы продали как encrypted) уходят клиенту в clear.
+		// Лучше отказаться стартовать, чем тихо обмануть юзера.
+		if !plainBindAllowed(s.cfg.ListenAddr) {
+			s.logger.Error("DoH plain HTTP refused — cert_path/key_path empty AND listen_addr не loopback/private",
+				zap.String("addr", s.cfg.ListenAddr))
+			return
+		}
 		// nginx (или другой reverse proxy) терминирует TLS, на нас идёт plain HTTP.
 		err = s.server.ListenAndServe()
 	} else {

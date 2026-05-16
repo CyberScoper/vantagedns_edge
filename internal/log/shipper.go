@@ -60,6 +60,13 @@ type Shipper struct {
 	buffer []Event
 	closed bool
 
+	// SECURITY/CORRECTNESS: flushSem гарантирует, что одновременно работает
+	// максимум один flush(). Старый код спавнил `go s.flush()` каждый раз,
+	// когда буфер достигал batchSize — под нагрузкой это легко даёт сотни
+	// конкурентных HTTP-POST'ов, дёргающихся за s.mu, retry-stampede при
+	// outage control plane и неупорядоченную доставку событий.
+	flushSem chan struct{}
+
 	ctx        context.Context
 	cancel     context.CancelFunc
 	tickerStop chan struct{}
@@ -80,6 +87,7 @@ func NewShipper(cfg Config, logger *zap.Logger) *Shipper {
 		logger:      logger,
 		http:        &http.Client{Timeout: 15 * time.Second},
 		buffer:      make([]Event, 0, batchSize),
+		flushSem:    make(chan struct{}, 1),
 		ctx:         ctx,
 		cancel:      cancel,
 		tickerStop:  make(chan struct{}),
@@ -107,7 +115,21 @@ func (s *Shipper) Push(e Event) {
 			zap.Int("dropped", drop))
 	}
 	if len(s.buffer) >= batchSize {
-		go s.flush()
+		// non-blocking: если уже flushим — пропускаем спавн, следующий Push
+		// или tick'er подберёт. Без recover здесь — panic в flush() валит ноду.
+		select {
+		case s.flushSem <- struct{}{}:
+			go func() {
+				defer func() {
+					<-s.flushSem
+					if r := recover(); r != nil {
+						s.logger.Error("shipper flush panic", zap.Any("panic", r))
+					}
+				}()
+				s.flush()
+			}()
+		default:
+		}
 	}
 }
 
@@ -124,12 +146,27 @@ func (s *Shipper) Flush() {
 }
 
 func (s *Shipper) tick() {
+	// SECURITY: recover внутри tick — panic в flush() (например, при
+	// неожиданном формате response) не должен валить tick-goroutine и
+	// останавливать query-log shipping навсегда.
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error("shipper tick panic", zap.Any("panic", r))
+		}
+	}()
 	t := time.NewTicker(flushInterval)
 	defer t.Stop()
 	for {
 		select {
 		case <-t.C:
-			s.flush()
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						s.logger.Error("shipper flush panic (tick)", zap.Any("panic", r))
+					}
+				}()
+				s.flush()
+			}()
 		case <-s.tickerStop:
 			return
 		}
@@ -233,7 +270,7 @@ func (s *Shipper) send(events []Event) error {
 		if err != nil {
 			lastErr = err
 		} else {
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				s.logger.Debug("shipper sent batch",
 					zap.Int("events", len(events)),
@@ -247,6 +284,8 @@ func (s *Shipper) send(events []Event) error {
 
 		// P-4: jitter ±25%. P-12: time.After + ctx.Done() вместо sleep.
 		if attempt < len(baseBackoffs)-1 {
+			// #nosec G404 — jitter для размытия retry-stampede edge-фермы,
+			// крипто-стойкость не нужна, math/rand достаточно.
 			jitter := time.Duration(rand.Int63n(int64(wait) / 2)) // 0..50%
 			delay := wait - wait/4 + jitter                        // 75% .. 125%
 			select {

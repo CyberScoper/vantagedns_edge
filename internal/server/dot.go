@@ -20,21 +20,42 @@ type DoTServer struct {
 	handle   HandlerFunc
 	logger   *zap.Logger
 	listener net.Listener
+	// SECURITY: жёсткий cap на число одновременных DoT-соединений.
+	// Без этого 64K accept()-ов от атакующего создают 64K горутин с буфером
+	// 64 KiB каждая (ReadFull(buf=size)) → ~4 GiB RAM + FD exhaustion и
+	// SYN-flood на ноду. 4096 — производственно-разумный потолок для одной
+	// edge-ноды, учитывая что DoT-keepalive обычно секунды, не минуты.
+	connSem chan struct{}
 }
 
+const dotMaxConcurrentConns = 4096
+
+// dotMaxDNSMessage — верхняя граница DNS over TCP/TLS сообщения. RFC 1035 §4.2.2
+// разрешает до 65535 (uint16 length prefix), но реальные запросы — десятки
+// байт. Принимать 65535 даёт attacker'у 64 KiB per-connection allocation,
+// что в комбинации с {N тысяч соединений × длинная iteration-deadline} даёт
+// memory-amplification. EDNS0 buf-size 4096 — практический потолок для query.
+const dotMaxDNSMessage = 4096
+
 func NewDoT(cfg config.DoTConfig, handle HandlerFunc, logger *zap.Logger) *DoTServer {
-	return &DoTServer{cfg: cfg, handle: handle, logger: logger}
+	return &DoTServer{
+		cfg:     cfg,
+		handle:  handle,
+		logger:  logger,
+		connSem: make(chan struct{}, dotMaxConcurrentConns),
+	}
 }
 
 func (s *DoTServer) Run(ctx context.Context) {
-	cert, err := tls.LoadX509KeyPair(s.cfg.CertPath, s.cfg.KeyPath)
+	cr, err := newCertReloader(s.cfg.CertPath, s.cfg.KeyPath, s.logger)
 	if err != nil {
 		s.logger.Error("load TLS cert", zap.Error(err))
 		return
 	}
+	go cr.watch(ctx)
 	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
+		GetCertificate: cr.getCertificate,
+		MinVersion:     tls.VersionTLS12,
 	}
 
 	ln, err := tls.Listen("tcp", s.cfg.ListenAddr, tlsCfg)
@@ -59,7 +80,18 @@ func (s *DoTServer) Run(ctx context.Context) {
 			}
 			continue
 		}
-		go s.handleConn(ctx, conn)
+		// SECURITY: non-blocking acquire — если cap исчерпан, дропаем accept'ы,
+		// иначе горутины копятся быстрее, чем cap высвобождается.
+		select {
+		case s.connSem <- struct{}{}:
+		default:
+			_ = conn.Close()
+			continue
+		}
+		go func(c net.Conn) {
+			defer func() { <-s.connSem }()
+			s.handleConn(ctx, c)
+		}(conn)
 	}
 }
 
@@ -109,6 +141,12 @@ func (s *DoTServer) handleConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		size := binary.BigEndian.Uint16(lenBuf[:])
+		// SECURITY: min DNS header — 12 байт; size < 12 либо malformed клиент,
+		// либо probe для allocation-amplification (мы бы allocate'или buf,
+		// req.Unpack отвалится, цикл продолжается).
+		if size < 12 || size > dotMaxDNSMessage {
+			return
+		}
 		buf := make([]byte, size)
 		if _, err := io.ReadFull(conn, buf); err != nil {
 			return
@@ -130,7 +168,7 @@ func (s *DoTServer) handleConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		var lenOut [2]byte
-		binary.BigEndian.PutUint16(lenOut[:], uint16(len(out)))
+		binary.BigEndian.PutUint16(lenOut[:], uint16(len(out))) // #nosec G115 — len > 0xFFFF проверено выше
 		_, _ = conn.Write(lenOut[:])
 		_, _ = conn.Write(out)
 	}

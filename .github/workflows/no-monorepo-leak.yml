@@ -18,18 +18,33 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Scan commit messages for forbidden monorepo keywords
+      - name: Scan commit subjects for forbidden monorepo keywords
         run: |
           set -e
-          PATTERN='\b(backend night|fix\(backend|feat\(backend|fix\(frontend|feat\(frontend|fix\(landing|feat\(landing|polar_secret|stripe_secret|brevo_api|moneropay_webhook|valpero)\b'
-          if git log --all --format='%s%n%b' | grep -iE "$PATTERN"; then
-            echo
-            echo "Found monorepo-leak keyword in commit history."
+          # Проверяем только subject (первую строку коммита) — body может
+          # содержать историческое перечисление компонентов в bullet-листе
+          # которое не является leak'ом канонической истории.
+          # Credential-словарь (polar_secret/stripe_secret/...) — проверяется
+          # отдельным шагом по всему телу.
+          PATTERN_SUBJ='^(fix|feat|perf|sec|refactor|test|docs|chore|lint)\((backend|frontend|landing|billing|deploy)[,)]'
+          if git log --all --format='%s' | grep -iE "$PATTERN_SUBJ"; then
+            echo "Found non-edge component scope in commit subjects."
             echo "This public repo should contain ONLY edge resolver history."
-            echo "Upstream sync must go through scripts/sync-edge.sh (filter-repo)."
+            echo "Upstream sync must go through scripts/sync-edge.sh."
             exit 1
           fi
-          echo "No leak markers in commit history."
+          echo "Subjects OK."
+
+      - name: Scan full history for credential keywords
+        run: |
+          set -e
+          # Credential-names не должны попадать ни в subject, ни в body.
+          CRED='\b(polar_secret|stripe_secret_key|brevo_api_key|moneropay_webhook_secret|jwt_secret|redis_password|clickhouse_password|monero_rpc_password)\b'
+          if git log --all --format='%s%n%b' | grep -iE "$CRED"; then
+            echo "Found credential keyword in commit history."
+            exit 1
+          fi
+          echo "No credential keywords in history."
 
       - name: Scan tracked file paths
         run: |

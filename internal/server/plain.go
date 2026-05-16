@@ -35,6 +35,7 @@ func (s *PlainServer) Run(ctx context.Context) {
 		defaultConfigID = "default0"
 	}
 	mux.HandleFunc(".", func(w dns.ResponseWriter, req *dns.Msg) {
+		defer recoverGoroutine(s.logger, "plain.handler")
 		resp := s.handle(ctx, defaultConfigID, req)
 		_ = w.WriteMsg(resp)
 	})

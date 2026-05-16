@@ -146,6 +146,22 @@ func msFromDuration(d time.Duration) uint16 {
 	return uint16(ms)
 }
 
+// recoverGoroutine — defense-in-depth обёртка для всех handler-горутин
+// (DoT handleConn, DoQ handleConn / handleStream, plain DNS mux-callback).
+// Без recover() panic в одном клиентском соединении валит ВЕСЬ процесс edge —
+// один битый DNS-message может убить ноду. http.Server (DoH) уже recover'ит
+// сам, miekg/dns тоже отчасти, но симметрия с DoT/DoQ требует явного слоя.
+// Логируем panic в zap (структурно) — Sentry подхватит через свой hook,
+// если он подключён в bootstrap'е.
+func recoverGoroutine(logger *zap.Logger, what string) {
+	if r := recover(); r != nil {
+		logger.Error("goroutine panic recovered",
+			zap.String("where", what),
+			zap.Any("panic", r),
+		)
+	}
+}
+
 // applyBlock пишет в resp "domain заблокирован" — стандартный NextDNS-pattern.
 // A и AAAA отвечают 0.0.0.0 / ::, остальные типы — NXDOMAIN.
 func applyBlock(resp *dns.Msg, q dns.Question) {

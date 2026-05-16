@@ -77,6 +77,7 @@ func (s *DoTServer) Shutdown() {
 const dotConnMaxLifetime = 10 * time.Minute
 
 func (s *DoTServer) handleConn(ctx context.Context, conn net.Conn) {
+	defer recoverGoroutine(s.logger, "dot.handleConn")
 	defer conn.Close()
 	tc, ok := conn.(*tls.Conn)
 	if !ok {

@@ -90,6 +90,7 @@ func (s *DoQServer) Shutdown() {
 }
 
 func (s *DoQServer) handleConn(ctx context.Context, conn *quic.Conn) {
+	defer recoverGoroutine(s.logger, "doq.handleConn")
 	defer conn.CloseWithError(0, "")
 
 	configID, ok := config.ExtractFromDoTSNI(conn.ConnectionState().TLS.ServerName)
@@ -113,6 +114,7 @@ func (s *DoQServer) handleConn(ctx context.Context, conn *quic.Conn) {
 }
 
 func (s *DoQServer) handleStream(ctx context.Context, configID string, stream *quic.Stream) {
+	defer recoverGoroutine(s.logger, "doq.handleStream")
 	defer stream.Close()
 
 	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
